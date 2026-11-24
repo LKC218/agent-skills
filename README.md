@@ -1,54 +1,76 @@
 # Agent Skills
 
-用于统一存放、版本管理与共享团队及个人使用的 Agent Skills（智能体技能）。
+用于统一存放、版本管理、校验与共享团队及个人使用的 Agent Skills（智能体技能）。
 
 ## 目录结构
 
 ```text
 agent-skills/
-├── .gitignore
-├── README.md
+├── .editorconfig                 # 统一编码、缩进与换行符规范
+├── .gitattributes                # 统一 Git 跨平台换行符与二进制文件策略
+├── .gitignore                    # 忽略系统临时文件、IDE 配置、依赖与敏感信息
+├── CONTRIBUTING.md               # 团队贡献与提交规范
+├── README.md                     # 仓库总览与技能清单
+├── docs/
+│   └── skill-spec.md             # Agent Skill 详细编写与安全规范
+├── scripts/
+│   ├── new_skill.py              # 一键基于模板创建新技能骨架
+│   ├── validate_skills.py        # 校验 skills/ 下所有技能是否符合规范
+│   └── sync_skills.py            # 将仓库技能同步到本地 Agent 客户端目录
+├── templates/
+│   └── skill-template/
+│       └── SKILL.md              # 标准技能模板
 └── skills/
-    └── <skill-name>/
-        ├── SKILL.md          # 必需：技能说明与 YAML frontmatter
-        ├── scripts/          # 可选：辅助脚本与工具
-        ├── references/       # 可选：参考文档与规范说明
-        ├── resources/        # 可选：模板、静态资源或数据文件
-        └── examples/         # 可选：示例输入输出或参考实现
+    └── <skill-name>/             # 各独立技能目录（kebab-case）
+        ├── SKILL.md              # 必需：技能指令与 YAML frontmatter
+        ├── scripts/              # 可选：辅助脚本
+        ├── references/           # 可选：参考手册与规范文档
+        ├── resources/            # 可选：静态模板与数据资源
+        └── examples/             # 可选：示例输入输出
 ```
 
-## 技能编写规范
+## 快速开始
 
-1. 每个技能在 `skills/` 下使用独立的小写短横线目录名（kebab-case），例如 `skills/git-safe-publish/`。
-2. 每个技能目录必须包含 `SKILL.md`，顶部包含标准 YAML frontmatter：
-
-```markdown
----
-name: your-skill-name
-description: 一句话说明该技能的用途及适用触发场景。
----
-
-# Skill Title
-
-编写清晰的执行步骤、约束条件与示例。
-```
-
-3. 切勿在技能目录或脚本中硬编码账号密码、API Key、Token 等敏感信息，应通过环境变量或本地配置读取。
-
-## 使用方式
-
-克隆仓库后，可将 `skills/` 下的单个技能目录复制到对应 Agent 客户端的技能目录（或通过软链接挂载），例如：
+### 1. 克隆仓库
 
 ```powershell
 git clone http://git.vicfun/RuiXuan/agent-skills.git
+cd agent-skills
 ```
 
-## 提交规范
+### 2. 新增技能
 
-建议遵循 Conventional Commits 风格：
+使用脚手架按规范生成技能骨架：
 
-- `feat:` 新增技能或为现有技能增加能力
-- `fix:` 修复技能脚本或说明中的问题
-- `docs:` 仅更新文档与使用说明
-- `refactor:` 重构技能结构或脚本实现
-- `chore:` 仓库配置、目录维护等杂项改动
+```powershell
+python scripts/new_skill.py my-new-skill --description "说明该技能的用途与触发场景" --with-dirs scripts references
+```
+
+### 3. 校验规范
+
+提交前运行校验脚本，检查目录命名、frontmatter 完整性及违禁文件：
+
+```powershell
+python scripts/validate_skills.py
+```
+
+### 4. 同步到本地 Agent 客户端
+
+```powershell
+# 预览将同步的技能
+python scripts/sync_skills.py --target ~/.gemini/config/skills --dry-run
+
+# 同步全部技能（或使用 --skills 指定部分技能）
+python scripts/sync_skills.py --target ~/.gemini/config/skills
+```
+
+## 技能清单
+
+| 技能名称 | 路径 | 简介 |
+| --- | --- | --- |
+| _（暂无）_ | `skills/` | 待导入或新增技能 |
+
+## 相关文档
+
+- 详细编写与安全规范：[docs/skill-spec.md](docs/skill-spec.md)
+- 贡献流程与自查清单：[CONTRIBUTING.md](CONTRIBUTING.md)
