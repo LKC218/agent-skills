@@ -1,0 +1,5 @@
+{
+  "base_url": "http://192.168.31.13:8080",
+  "default_workspace": "rx",
+  "api_key": "plane_api_请替换为你的个人API令牌"
+}

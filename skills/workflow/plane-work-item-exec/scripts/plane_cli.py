@@ -1,0 +1,1949 @@
+#!/usr/bin/env python3
+"""Plane REST API v1 通用工作项拉取、传图附件、状态流转与闭环交付 CLI。"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+# 确保 Windows 终端输出不因 GBK 编码崩溃
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+DEFAULT_CONFIG_PATH = Path.home() / ".gemini" / "config" / "plane-api.json"
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
+KEY_RE = re.compile(r"^([A-Za-z0-9]+-\d+)$")
+BROWSE_URL_RE = re.compile(
+    r"^https?://[^/]+/([^/]+)/browse/([A-Za-z0-9]+-\d+)/?", re.IGNORECASE
+)
+
+
+class _ReadableHTMLParser(HTMLParser):
+    """将 Plane 富文本 HTML 转为结构清晰的纯文本。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._ol_stack: list[int] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if tag in ("h1", "h2", "h3", "h4"):
+            level = int(tag[1])
+            self.parts.append(f"\n{'#' * level} ")
+        elif tag == "ol":
+            self._ol_stack.append(0)
+        elif tag == "ul":
+            self._ol_stack.append(-1)
+        elif tag == "li":
+            indent = "  " * max(0, len(self._ol_stack) - 1)
+            if self._ol_stack and self._ol_stack[-1] >= 0:
+                self._ol_stack[-1] += 1
+                self.parts.append(f"\n{indent}{self._ol_stack[-1]}. ")
+            else:
+                self.parts.append(f"\n{indent}- ")
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag == "code":
+            self.parts.append("`")
+        elif tag == "img":
+            alt = attr_map.get("alt") or "图片"
+            src = attr_map.get("src") or ""
+            self.parts.append(f"\n[内嵌图片: {alt} | {src}]\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("h1", "h2", "h3", "h4", "p"):
+            self.parts.append("\n")
+        elif tag in ("ol", "ul") and self._ol_stack:
+            self._ol_stack.pop()
+            if not self._ol_stack:
+                self.parts.append("\n")
+        elif tag == "code":
+            self.parts.append("`")
+
+    def handle_data(self, data: str) -> None:
+        if data:
+            self.parts.append(data)
+
+
+def html_to_text(raw_html: str | None) -> str:
+    """将富文本 HTML 转为可读文本。"""
+    if not raw_html:
+        return ""
+    parser = _ReadableHTMLParser()
+    parser.feed(raw_html)
+    parser.close()
+    text = "".join(parser.parts)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def format_inline_markup(text: str) -> str:
+    """转义 HTML 并保留基础行内代码与加粗格式。"""
+    escaped = html.escape(text)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+    return escaped
+
+
+def text_to_html(text: str) -> str:
+    """将纯文本或基础 Markdown（标题/有序无序列表/段落）转换为简单安全的 Plane HTML。"""
+    stripped = text.strip()
+    if stripped.startswith("<") and stripped.endswith(">"):
+        return stripped
+    blocks: list[str] = []
+    list_tag: str | None = None
+    list_items: list[str] = []
+
+    def flush_list() -> None:
+        nonlocal list_tag
+        if list_items and list_tag:
+            blocks.append(f"<{list_tag}>" + "".join(list_items) + f"</{list_tag}>")
+            list_items.clear()
+        list_tag = None
+
+    for line in stripped.splitlines():
+        s = line.strip()
+        if not s:
+            flush_list()
+            continue
+        m_heading = re.match(r"^(#{1,4})\s+(.+)$", s)
+        m_ol = re.match(r"^\d+\.\s+(.+)$", s)
+        if m_heading:
+            flush_list()
+            level = len(m_heading.group(1))
+            blocks.append(f"<h{level}>{format_inline_markup(m_heading.group(2).strip())}</h{level}>")
+        elif s.startswith(("- ", "* ")):
+            if list_tag != "ul":
+                flush_list()
+                list_tag = "ul"
+            list_items.append(f"<li>{format_inline_markup(s[2:].strip())}</li>")
+        elif m_ol:
+            if list_tag != "ol":
+                flush_list()
+                list_tag = "ol"
+            list_items.append(f"<li>{format_inline_markup(m_ol.group(1).strip())}</li>")
+        else:
+            flush_list()
+            blocks.append(f"<p>{format_inline_markup(s)}</p>")
+    flush_list()
+    return "".join(blocks) or "<p></p>"
+
+
+def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, str]:
+    """读取 Plane API 配置，环境变量优先于本地全局配置文件。"""
+    file_cfg: dict[str, str] = {}
+    if config_path.exists():
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+
+    base_url = os.environ.get("PLANE_BASE_URL") or file_cfg.get("base_url", "")
+    workspace = os.environ.get("PLANE_WORKSPACE") or file_cfg.get("default_workspace", "")
+    api_key = os.environ.get("PLANE_API_KEY") or file_cfg.get("api_key", "")
+
+    if not base_url or not api_key:
+        raise RuntimeError(
+            f"缺少 Plane 配置，请设置 PLANE_BASE_URL/PLANE_API_KEY 或检查 {config_path}"
+        )
+    return {
+        "base_url": base_url.rstrip("/"),
+        "workspace": workspace,
+        "api_key": api_key,
+    }
+
+
+def parse_target(raw: str, default_workspace: str) -> tuple[str, str, str]:
+    """解析输入目标，返回 (workspace, kind['key'|'uuid'], value)。"""
+    val = raw.strip()
+    m_url = BROWSE_URL_RE.match(val)
+    if m_url:
+        return m_url.group(1), "key", m_url.group(2).upper()
+    m_key = KEY_RE.match(val)
+    if m_key:
+        if not default_workspace:
+            raise ValueError("未配置 default_workspace，请通过 --workspace 指定")
+        return default_workspace, "key", m_key.group(1).upper()
+    if UUID_RE.match(val):
+        if not default_workspace:
+            raise ValueError("未配置 default_workspace，请通过 --workspace 指定")
+        return default_workspace, "uuid", val.lower()
+    raise ValueError(
+        f"无法识别的工作项标识: {raw}（支持 RX003-1、浏览链接或 UUID）"
+    )
+
+
+class PlaneClient:
+    """Plane REST API v1 轻量客户端。"""
+
+    def __init__(self, base_url: str, api_key: str, workspace: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.workspace = workspace
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        raw_bytes: bool = False,
+    ) -> Any:
+        url = f"{self.base_url}/api/v1/workspaces/{self.workspace}{path}"
+        headers = {"X-API-Key": self.api_key}
+        data: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read()
+                if raw_bytes:
+                    return body
+                return json.loads(body.decode("utf-8")) if body else {}
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Plane API {method} {path} 失败 ({exc.code}): {err_body}") from exc
+
+    def resolve_issue(self, kind: str, value: str, project_id: str | None = None) -> dict[str, Any]:
+        if kind == "key":
+            return self.request("GET", f"/work-items/{urllib.parse.quote(value)}/")
+        if not project_id:
+            raise ValueError("使用工作项 UUID 时必须同时传入 --project <project_id>")
+        return self.request("GET", f"/projects/{project_id}/issues/{value}/")
+
+
+def sanitize_filename(name: str) -> str:
+    """清理附件文件名中的非法路径字符。"""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
+    return cleaned or "attachment.bin"
+
+
+GROUP_ORDER = {"backlog": 0, "unstarted": 1, "started": 2, "completed": 3}
+STAGE_TARGET_GROUPS: dict[str, tuple[str, ...]] = {
+    "plan": ("unstarted", "started"),
+    "start": ("started",),
+    "test": ("started",),
+    "done": ("completed",),
+}
+QA_STATE_KEYWORDS = ("待测试", "待验收", "ready for qa", "ready for test", "qa", "review")
+IN_QA_STATE_KEYWORDS = ("测试中", "testing", "in qa")
+
+
+def find_qa_state(states: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """按常见名称优先匹配项目中的「待测试 / 待验收」状态。"""
+    for kw in QA_STATE_KEYWORDS:
+        for s in states:
+            name = (s.get("name") or "").strip().lower()
+            if name == kw or kw in name:
+                return s
+    return None
+
+
+def get_project_states(client: PlaneClient, project_id: str) -> list[dict[str, Any]]:
+    """获取项目下的工作流状态列表。"""
+    states_res = client.request("GET", f"/projects/{project_id}/states/")
+    states = states_res.get("results", states_res) if isinstance(states_res, dict) else states_res
+    return sorted(states, key=lambda s: float(s.get("sequence") or 0))
+
+
+def get_project_labels(client: PlaneClient, project_id: str) -> list[dict[str, Any]]:
+    """实时获取项目下最新的全部标签列表。"""
+    res = client.request("GET", f"/projects/{project_id}/labels/")
+    labels = res.get("results", res) if isinstance(res, dict) else res
+    return labels if isinstance(labels, list) else []
+
+
+def get_project_cycles(client: PlaneClient, project_id: str) -> list[dict[str, Any]]:
+    """实时获取项目下的全部周期列表。"""
+    res = client.request("GET", f"/projects/{project_id}/cycles/")
+    cycles = res.get("results", res) if isinstance(res, dict) else res
+    return cycles if isinstance(cycles, list) else []
+
+
+def get_project_members(client: PlaneClient, project_id: str) -> list[dict[str, Any]]:
+    """实时获取项目成员列表。"""
+    res = client.request("GET", f"/projects/{project_id}/members/")
+    members = res if isinstance(res, list) else res.get("results", [])
+    return members if isinstance(members, list) else []
+
+
+def resolve_module(modules: list[dict[str, Any]], query: str) -> dict[str, Any]:
+    """按 UUID、精确名称或唯一模糊名称匹配项目内模块。"""
+    q = query.strip().lower()
+    matched = [
+        m
+        for m in modules
+        if (m.get("id") or "").lower() == q or (m.get("name") or "").strip().lower() == q
+    ]
+    if not matched:
+        matched = [m for m in modules if q in (m.get("name") or "").strip().lower()]
+    if len(matched) != 1:
+        names = ", ".join(m.get("name") or "" for m in modules)
+        raise RuntimeError(f"未能唯一匹配模块 '{query}'，当前项目可用模块: {names or '(无)'}")
+    return matched[0]
+
+
+def resolve_cycle(cycles: list[dict[str, Any]], query: str) -> dict[str, Any]:
+    """按 UUID、精确名称或唯一模糊名称匹配项目内周期。"""
+    q = query.strip().lower()
+    matched = [
+        c
+        for c in cycles
+        if (c.get("id") or "").lower() == q or (c.get("name") or "").strip().lower() == q
+    ]
+    if not matched:
+        matched = [c for c in cycles if q in (c.get("name") or "").strip().lower()]
+    if len(matched) != 1:
+        names = ", ".join(c.get("name") or "" for c in cycles)
+        raise RuntimeError(f"未能唯一匹配周期 '{query}'，当前项目可用周期: {names or '(无)'}")
+    return matched[0]
+
+
+def resolve_member(members: list[dict[str, Any]], query: str) -> dict[str, Any]:
+    """按 UUID、显示名、姓名或邮箱唯一匹配项目成员。"""
+    q = query.strip().lower()
+    matched = [
+        m
+        for m in members
+        if q
+        in {
+            (m.get("id") or "").lower(),
+            (m.get("display_name") or "").strip().lower(),
+            (m.get("first_name") or "").strip().lower(),
+            (m.get("email") or "").strip().lower(),
+        }
+    ]
+    if len(matched) != 1:
+        names = ", ".join(
+            m.get("display_name") or m.get("first_name") or m.get("email") or m.get("id", "")
+            for m in members
+        )
+        raise RuntimeError(f"未能唯一匹配成员 '{query}'，当前项目成员: {names or '(无)'}")
+    return matched[0]
+
+
+def parse_label_args(raw_values: list[str] | None) -> list[str]:
+    """解析逗号/分号分隔或多次传入的标签参数。"""
+    out: list[str] = []
+    for raw in raw_values or []:
+        for item in re.split(r"[,;，；\n]+", raw):
+            s = item.strip()
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
+def resolve_label(labels: list[dict[str, Any]], query: str) -> dict[str, Any]:
+    """按 UUID 或名称唯一匹配项目内标签。"""
+    q = query.strip().lower()
+    matched = [
+        lb
+        for lb in labels
+        if (lb.get("id") or "").lower() == q or (lb.get("name") or "").strip().lower() == q
+    ]
+    if len(matched) != 1:
+        names = ", ".join(lb.get("name") or "" for lb in labels)
+        raise RuntimeError(f"未能唯一匹配标签 '{query}'，当前项目可用标签: {names or '(无)'}")
+    return matched[0]
+
+
+def compute_updated_labels(
+    current_ids: list[str],
+    all_labels: list[dict[str, Any]],
+    add_queries: list[str],
+    remove_queries: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """计算增删后的标签 ID 列表，返回 (new_ids, added_names, removed_names)。"""
+    label_map = {lb["id"]: lb for lb in all_labels if lb.get("id")}
+    new_ids = list(dict.fromkeys(current_ids or []))
+    added_names: list[str] = []
+    removed_names: list[str] = []
+
+    for q in add_queries:
+        lb = resolve_label(all_labels, q)
+        lid = lb["id"]
+        if lid not in new_ids:
+            new_ids.append(lid)
+            added_names.append(lb.get("name") or lid)
+
+    for q in remove_queries:
+        lb = resolve_label(all_labels, q)
+        lid = lb["id"]
+        if lid in new_ids:
+            new_ids = [x for x in new_ids if x != lid]
+            removed_names.append(lb.get("name") or label_map.get(lid, {}).get("name") or lid)
+
+    return new_ids, added_names, removed_names
+
+
+def resolve_project(client: PlaneClient, project_ref: str) -> dict[str, Any]:
+    """按 UUID、项目标识（如 RX003）或项目名称解析项目。"""
+    ref = project_ref.strip()
+    if UUID_RE.match(ref):
+        return client.request("GET", f"/projects/{ref.lower()}/")
+
+    res = client.request("GET", "/projects/")
+    projects = res.get("results", res) if isinstance(res, dict) else res
+    q = ref.lower()
+    matched = [
+        p
+        for p in projects
+        if (p.get("identifier") or "").strip().lower() == q
+        or (p.get("name") or "").strip().lower() == q
+    ]
+    if not matched:
+        matched = [p for p in projects if q in (p.get("name") or "").strip().lower()]
+    if len(matched) != 1:
+        names = ", ".join(f"{p.get('identifier')}({p.get('name')})" for p in projects)
+        raise RuntimeError(f"未能唯一匹配项目 '{project_ref}'，可用项目: {names}")
+    return matched[0]
+
+
+def get_project_modules(client: PlaneClient, project_id: str) -> list[dict[str, Any]]:
+    """实时获取项目下最新的全部模块列表。"""
+    res = client.request("GET", f"/projects/{project_id}/modules/")
+    modules = res.get("results", res) if isinstance(res, dict) else res
+    return modules if isinstance(modules, list) else []
+
+
+def extract_module_brief(description: str | None, max_len: int = 110) -> tuple[str, str]:
+    """从模块描述中提取【分组】与简短【范围】摘要。"""
+    text = (description or "").strip()
+    if not text:
+        return "", ""
+    group = ""
+    m_group = re.search(r"【分组】\s*([^\n\r]+)", text)
+    if m_group:
+        group = m_group.group(1).strip()
+
+    scope = ""
+    m_scope = re.search(r"【范围】\s*([^\n\r]+)", text)
+    if m_scope:
+        scope = m_scope.group(1).strip()
+    else:
+        for line in text.splitlines():
+            s = line.strip()
+            if s and not s.startswith("【分组】"):
+                scope = s
+                break
+
+    if len(scope) > max_len:
+        scope = scope[: max_len - 1].rstrip() + "…"
+    return group, scope
+
+
+def serialize_module(mod: dict[str, Any], include_description: bool = True) -> dict[str, Any]:
+    """标准化模块输出结构。"""
+    group, brief = extract_module_brief(mod.get("description"))
+    item: dict[str, Any] = {
+        "id": mod.get("id"),
+        "name": mod.get("name"),
+        "status": mod.get("status"),
+        "group": group,
+        "brief": brief,
+        "total_issues": mod.get("total_issues"),
+        "completed_issues": mod.get("completed_issues"),
+    }
+    if include_description:
+        item["description"] = (mod.get("description") or "").strip()
+    return item
+
+
+def find_issue_modules(
+    client: PlaneClient,
+    project_id: str,
+    issue_id: str,
+    modules: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """动态查询工作项所属模块（按 total_issues 剪枝并并发反查），返回 (命中模块, 全部模块)。"""
+    all_modules = modules if modules is not None else get_project_modules(client, project_id)
+    candidates = [
+        m for m in all_modules if m.get("total_issues") is None or int(m.get("total_issues") or 0) > 0
+    ]
+    if not candidates:
+        return [], all_modules
+
+    def _check(mod: dict[str, Any]) -> dict[str, Any] | None:
+        mid = mod.get("id")
+        if not mid:
+            return None
+        try:
+            res = client.request("GET", f"/projects/{project_id}/modules/{mid}/module-issues/")
+            items = res.get("results", res) if isinstance(res, dict) else res
+            if any(
+                (it.get("id") == issue_id or it.get("issue") == issue_id)
+                for it in (items or [])
+                if isinstance(it, dict)
+            ):
+                return mod
+        except Exception:
+            return None
+        return None
+
+    matched: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+        for res_mod in pool.map(_check, candidates):
+            if res_mod is not None:
+                matched.append(res_mod)
+    return matched, all_modules
+
+
+def find_issue_cycles(
+    client: PlaneClient,
+    project_id: str,
+    issue_id: str,
+    cycles: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """动态查询工作项所属周期（按 total_issues 剪枝并并发反查）。"""
+    all_cycles = cycles if cycles is not None else get_project_cycles(client, project_id)
+    candidates = [
+        c for c in all_cycles if c.get("total_issues") is None or int(c.get("total_issues") or 0) > 0
+    ]
+    if not candidates:
+        return []
+
+    def _check(cyc: dict[str, Any]) -> dict[str, Any] | None:
+        cid = cyc.get("id")
+        if not cid:
+            return None
+        try:
+            res = client.request("GET", f"/projects/{project_id}/cycles/{cid}/cycle-issues/")
+            items = res.get("results", res) if isinstance(res, dict) else res
+            if any(
+                (it.get("id") == issue_id or it.get("issue") == issue_id)
+                for it in (items or [])
+                if isinstance(it, dict)
+            ):
+                return cyc
+        except Exception:
+            return None
+        return None
+
+    matched: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+        for res_cyc in pool.map(_check, candidates):
+            if res_cyc is not None:
+                matched.append(res_cyc)
+    return matched
+
+
+def resolve_state(client: PlaneClient, project_id: str, target_state: str) -> dict[str, Any]:
+    """按 UUID、名称或状态 group 唯一匹配项目内状态。"""
+    states = get_project_states(client, project_id)
+
+    query = target_state.strip().lower()
+    matched = [
+        s for s in states
+        if s["id"].lower() == query or s["name"].strip().lower() == query
+    ]
+    if not matched:
+        matched = [s for s in states if (s.get("group") or "").lower() == query]
+
+    if len(matched) != 1:
+        names = ", ".join(f"{s['name']}({s.get('group')})" for s in states)
+        raise RuntimeError(f"未能唯一匹配状态 '{target_state}'，当前项目可用状态: {names}")
+    return matched[0]
+
+
+def pick_advance_state(
+    states: list[dict[str, Any]], current_state_id: str | None, stage: str
+) -> tuple[dict[str, Any] | None, str]:
+    """按阶段安全向前挑选目标状态（单向只进不退，兼容中英文自定义状态名）。"""
+    if stage not in STAGE_TARGET_GROUPS:
+        raise ValueError(f"不支持的阶段 '{stage}'，可选: {', '.join(STAGE_TARGET_GROUPS)}")
+
+    state_map = {s["id"]: s for s in states}
+    cur = state_map.get(current_state_id or "", {})
+    cur_group = (cur.get("group") or "").lower()
+    cur_name = cur.get("name") or current_state_id or "未知"
+
+    if cur_group not in GROUP_ORDER:
+        return None, f"当前状态为 {cur_name} [{cur_group or 'unknown'}]，跳过自动推进"
+
+    if stage == "test":
+        candidate = find_qa_state(states)
+        if not candidate:
+            return None, f"项目未配置「待测试/待验收」状态，保持 {cur_name}"
+        cur_name_lower = cur_name.strip().lower()
+        if (
+            cur_group == "completed"
+            or cur.get("id") == candidate.get("id")
+            or any(kw in cur_name_lower for kw in QA_STATE_KEYWORDS + IN_QA_STATE_KEYWORDS)
+        ):
+            return None, f"当前状态已处于 {cur_name} [{cur_group}]，无需重复或回退推进"
+        return candidate, f"{cur_name} -> {candidate['name']}"
+
+    candidate = None
+    for grp in STAGE_TARGET_GROUPS[stage]:
+        in_grp = [s for s in states if (s.get("group") or "").lower() == grp]
+        if in_grp:
+            candidate = in_grp[0]
+            break
+
+    if not candidate:
+        return None, f"项目未配置阶段 '{stage}' 对应的目标状态，保持 {cur_name}"
+
+    target_group = (candidate.get("group") or "").lower()
+    if GROUP_ORDER[cur_group] >= GROUP_ORDER[target_group]:
+        return None, f"当前状态已处于 {cur_name} [{cur_group}]，无需重复或回退推进"
+
+    return candidate, f"{cur_name} -> {candidate['name']}"
+
+
+def today_beijing() -> str:
+    """返回北京时间当前日期（YYYY-MM-DD）。"""
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+
+
+def compute_date_updates(
+    issue: dict[str, Any],
+    target_group: str | None,
+    today_str: str | None = None,
+    keep_target_date: bool = False,
+) -> dict[str, str]:
+    """根据目标状态组自动计算 start_date / target_date 更新字段。"""
+    today = today_str or today_beijing()
+    grp = (target_group or "").lower()
+    updates: dict[str, str] = {}
+
+    # 进入 Todo(unstarted) 及之后各阶段时，若尚未记录开始日期，则自动写入当天
+    if grp in ("unstarted", "started", "completed") and not issue.get("start_date"):
+        updates["start_date"] = today
+
+    # 进入完成(completed)阶段时，记录实际完成日期（除非显式保留原截止日期）
+    if grp == "completed" and not keep_target_date:
+        updates["target_date"] = today
+
+    return updates
+
+
+def advance_issue_stage(
+    client: PlaneClient,
+    issue: dict[str, Any],
+    stage: str,
+    states: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """安全将工作项状态单向推进到指定阶段对应状态，并同步补齐起止日期。"""
+    pid = issue["project"]
+    all_states = states if states is not None else get_project_states(client, pid)
+    target, reason = pick_advance_state(all_states, issue.get("state"), stage)
+
+    state_map = {s["id"]: s for s in all_states}
+    effective_state = target or state_map.get(issue.get("state") or "", {})
+    effective_group = (effective_state.get("group") or "").lower()
+    date_updates = compute_date_updates(issue, effective_group)
+
+    patch_payload: dict[str, Any] = dict(date_updates)
+    if target:
+        patch_payload["state"] = target["id"]
+
+    if patch_payload:
+        updated = client.request(
+            "PATCH",
+            f"/projects/{pid}/issues/{issue['id']}/",
+            payload=patch_payload,
+        )
+        for k in ("start_date", "target_date", "state"):
+            if k in updated:
+                issue[k] = updated[k]
+            elif k in patch_payload:
+                issue[k] = patch_payload[k]
+
+    if date_updates:
+        date_note = ", ".join(f"{k}={v}" for k, v in date_updates.items())
+        reason = f"{reason} | 日期记录: {date_note}"
+
+    return target, reason
+
+
+def build_multipart_form_data(
+    fields: dict[str, Any],
+    file_field: str,
+    filename: str,
+    file_bytes: bytes,
+    content_type: str,
+) -> tuple[bytes, str]:
+    """按 S3 预签名 POST 要求构造 multipart/form-data 请求体（表单字段置于文件之前）。"""
+    boundary = f"----PlaneBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{v}\r\n".encode("utf-8")
+        )
+    safe_name = filename.replace('"', "_")
+    chunks.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def upload_attachment(
+    client: PlaneClient, project_id: str, issue_id: str, file_path: Path
+) -> dict[str, Any]:
+    """执行两步预签名上传并确认工作项附件，失败时自动清理残留记录。"""
+    if not file_path.is_file():
+        raise FileNotFoundError(f"附件文件不存在: {file_path}")
+    file_bytes = file_path.read_bytes()
+    size = len(file_bytes)
+    if size == 0:
+        raise ValueError(f"附件文件为空: {file_path}")
+    if size > MAX_ATTACHMENT_BYTES:
+        raise ValueError(f"附件大小 {size} 字节超过限制 ({MAX_ATTACHMENT_BYTES} 字节): {file_path}")
+
+    mime, _ = mimetypes.guess_type(file_path.name)
+    content_type = mime or "application/octet-stream"
+
+    presign = client.request(
+        "POST",
+        f"/projects/{project_id}/work-items/{issue_id}/attachments/",
+        payload={"name": file_path.name, "size": size, "type": content_type},
+    )
+    att_id = presign["attachment"]["id"]
+    upload_data = presign["upload_data"]
+
+    try:
+        body, mp_ct = build_multipart_form_data(
+            upload_data["fields"], "file", file_path.name, file_bytes, content_type
+        )
+        req = urllib.request.Request(
+            upload_data["url"],
+            data=body,
+            headers={"Content-Type": mp_ct, "Content-Length": str(len(body))},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if resp.status not in (200, 201, 204):
+                raise RuntimeError(f"存储端上传返回异常状态: {resp.status}")
+
+        client.request(
+            "PATCH",
+            f"/projects/{project_id}/work-items/{issue_id}/attachments/{att_id}/",
+            payload={"is_uploaded": True},
+        )
+    except Exception:
+        # 补偿清理未上传成功的空附件记录，避免网页端计入无效附件
+        try:
+            client.request(
+                "DELETE",
+                f"/projects/{project_id}/work-items/{issue_id}/attachments/{att_id}/",
+            )
+        except Exception:
+            pass
+        raise
+
+    asset_url = (
+        f"{client.base_url}/api/assets/v2/workspaces/{client.workspace}"
+        f"/projects/{project_id}/issues/{issue_id}/attachments/{att_id}/"
+    )
+    return {
+        "id": att_id,
+        "name": file_path.name,
+        "size": size,
+        "type": content_type,
+        "asset_url": asset_url,
+    }
+
+
+def read_git_context() -> str | None:
+    """尝试读取当前工作目录最近一次 Git 提交信息（非 Git 仓库返回 None）。"""
+    try:
+        proc = subprocess.run(
+            ["git", "log", "-1", "--pretty=format:%h %s (%an)"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        branch_proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+            prefix = f"[{branch}] " if branch else ""
+            return f"{prefix}{proc.stdout.strip()}"
+    except Exception:
+        return None
+    return None
+
+
+def check_acceptance_boxes(description_html: str) -> tuple[str, int]:
+    """将工作项正文中的未勾选验收项更新为已勾选（同时兼容纯文本 [ ] 与 Plane 原生 TipTap taskItem 复选框）。"""
+    if not description_html:
+        return description_html, 0
+    # 1. 兼容纯文本 "[ ] " 与 HTML 标签内部前缀 "[ ] "
+    updated, plain_count = re.subn(r"\[\s\]\s", "[x] ", description_html)
+    # 2. 兼容 Plane 网页端 TipTap 原生 taskList 复选框：data-checked="false"
+    updated, tiptap_count = re.subn(
+        r"""data-checked=(["'])false\1""",
+        r'data-checked=\1true\1',
+        updated,
+        flags=re.IGNORECASE,
+    )
+    if tiptap_count > 0:
+        updated = re.sub(
+            r"""(<li[^>]*data-checked=["']true["'][^>]*>.*?<input\b(?![^>]*\bchecked\b)[^>]*type=["']checkbox["'][^>]*)(>)""",
+            r'\1 checked="checked"\2',
+            updated,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    return updated, plain_count + tiptap_count
+
+
+def build_image_blocks(uploaded_items: list[dict[str, Any]]) -> str:
+    """将已上传的附件（尤其是图片）渲染为带内嵌图的评论 HTML 片段。"""
+    if not uploaded_items:
+        return ""
+    blocks: list[str] = []
+    for item in uploaded_items:
+        name = html.escape(item["name"])
+        url = html.escape(item["asset_url"])
+        if str(item.get("type", "")).startswith("image/"):
+            blocks.append(f"<p><strong>{name}</strong></p><p><img src=\"{url}\" alt=\"{name}\" /></p>")
+        else:
+            blocks.append(f"<p>已上传附件：<code>{name}</code></p>")
+    return "".join(blocks)
+
+
+def build_delivery_html(
+    summary: str,
+    files: list[str],
+    test_result: str | None,
+    commit_info: str | None,
+    notes: str | None,
+    uploaded_images: list[dict[str, Any]],
+    start_date: str | None = None,
+    target_date: str | None = None,
+) -> str:
+    """生成标准化交付闭环评论 HTML。"""
+    parts: list[str] = [f"<p><strong>交付摘要</strong>：{format_inline_markup(summary)}</p>"]
+
+    if start_date or target_date:
+        span = f"{start_date or '-'} ~ {target_date or '-'}"
+        parts.append(f"<p><strong>计划周期</strong>：<code>{html.escape(span)}</code></p>")
+
+    if files:
+        items = "".join(f"<li><code>{html.escape(f)}</code></li>" for f in files)
+        parts.append(f"<p><strong>涉及文件</strong>：</p><ul>{items}</ul>")
+
+    if test_result:
+        parts.append(f"<p><strong>验证与测试</strong>：{format_inline_markup(test_result)}</p>")
+
+    if commit_info:
+        parts.append(f"<p><strong>代码提交</strong>：<code>{html.escape(commit_info)}</code></p>")
+
+    if uploaded_images:
+        parts.append("<p><strong>修复后验证截图</strong>：</p>")
+        parts.append(build_image_blocks(uploaded_images))
+
+    if notes:
+        parts.append(f"<p><strong>备注说明</strong>：{format_inline_markup(notes)}</p>")
+
+    return "".join(parts)
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    issue = client.resolve_issue(kind, val, args.project)
+    issue_id = issue["id"]
+    pid = issue["project"]
+    seq = issue.get("sequence_id")
+
+    project = client.request("GET", f"/projects/{pid}/")
+    identifier = project.get("identifier") or ""
+    issue_key = f"{identifier}-{seq}" if identifier and seq else val
+
+    states = get_project_states(client, pid)
+    state_map = {s["id"]: s for s in states}
+
+    state_transition_msg: str | None = None
+    if args.stage:
+        advanced, state_transition_msg = advance_issue_stage(client, issue, args.stage, states)
+        if advanced:
+            issue["state"] = advanced["id"]
+
+    members_res = client.request("GET", f"/projects/{pid}/members/")
+    members = members_res if isinstance(members_res, list) else members_res.get("results", [])
+    member_map = {m["id"]: m for m in members}
+
+    all_labels: list[dict[str, Any]] = []
+    try:
+        all_labels = get_project_labels(client, pid)
+    except Exception:
+        all_labels = []
+    label_map = {lb["id"]: lb for lb in all_labels if lb.get("id")}
+    issue_labels = [
+        {
+            "id": lid,
+            "name": label_map.get(lid, {}).get("name") or lid,
+            "color": label_map.get(lid, {}).get("color"),
+            "description": label_map.get(lid, {}).get("description") or "",
+        }
+        for lid in (issue.get("labels") or [])
+    ]
+
+    comments_res = client.request("GET", f"/projects/{pid}/issues/{issue_id}/comments/")
+    comments = comments_res.get("results", []) if isinstance(comments_res, dict) else comments_res
+
+    attachments = client.request("GET", f"/projects/{pid}/work-items/{issue_id}/attachments/")
+    if isinstance(attachments, dict):
+        attachments = attachments.get("results", [])
+
+    matched_modules: list[dict[str, Any]] = []
+    all_modules: list[dict[str, Any]] = []
+    if not args.no_modules:
+        try:
+            matched_modules, all_modules = find_issue_modules(client, pid, issue_id)
+        except Exception:
+            matched_modules, all_modules = [], []
+
+    matched_cycles: list[dict[str, Any]] = []
+    try:
+        matched_cycles = find_issue_cycles(client, pid, issue_id)
+    except Exception:
+        matched_cycles = []
+
+    parent_issue: dict[str, Any] | None = None
+    parent_id = issue.get("parent")
+    if parent_id:
+        try:
+            p_raw = client.request("GET", f"/projects/{pid}/issues/{parent_id}/")
+            p_seq = p_raw.get("sequence_id")
+            p_key = f"{identifier}-{p_seq}" if identifier and p_seq else parent_id
+            parent_issue = {
+                "id": parent_id,
+                "key": p_key,
+                "title": p_raw.get("name"),
+            }
+        except Exception:
+            parent_issue = {"id": parent_id, "key": parent_id, "title": None}
+
+    # 将附件下载到独立临时目录（或显式传入目录），避免污染业务代码仓库
+    out_dir = (
+        Path(args.out_dir)
+        if args.out_dir
+        else Path(tempfile.gettempdir()) / "plane_exec" / issue_key
+    )
+    downloaded: list[dict[str, Any]] = []
+    if attachments and not args.no_download:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for idx, att in enumerate(attachments, 1):
+            attrs = att.get("attributes") or {}
+            orig_name = attrs.get("name") or f"attachment_{idx}"
+            mime = attrs.get("type") or ""
+            att_id = att["id"]
+            if args.images_only and not mime.startswith("image/"):
+                continue
+            raw = client.request(
+                "GET",
+                f"/projects/{pid}/work-items/{issue_id}/attachments/{att_id}/",
+                raw_bytes=True,
+            )
+            local_path = out_dir / f"{idx:02d}_{sanitize_filename(orig_name)}"
+            local_path.write_bytes(raw)
+            downloaded.append(
+                {
+                    "id": att_id,
+                    "name": orig_name,
+                    "type": mime,
+                    "size": len(raw),
+                    "local_path": str(local_path),
+                }
+            )
+
+    cur_state = state_map.get(issue.get("state"), {})
+    assignees = [
+        member_map.get(uid, {}).get("display_name")
+        or member_map.get(uid, {}).get("first_name")
+        or uid
+        for uid in (issue.get("assignees") or [])
+    ]
+
+    result = {
+        "workspace": ws,
+        "issue_key": issue_key,
+        "issue_id": issue_id,
+        "project_id": pid,
+        "project_name": project.get("name"),
+        "browse_url": f"{cfg['base_url']}/{ws}/browse/{issue_key}/",
+        "title": issue.get("name"),
+        "priority": issue.get("priority"),
+        "state": {
+            "id": issue.get("state"),
+            "name": cur_state.get("name"),
+            "group": cur_state.get("group"),
+        },
+        "state_transition": state_transition_msg,
+        "start_date": issue.get("start_date"),
+        "target_date": issue.get("target_date"),
+        "available_states": [
+            {"id": s["id"], "name": s["name"], "group": s.get("group")} for s in states
+        ],
+        "labels": issue_labels,
+        "available_labels": [
+            {
+                "id": lb.get("id"),
+                "name": lb.get("name"),
+                "color": lb.get("color"),
+                "description": lb.get("description") or "",
+            }
+            for lb in all_labels
+        ],
+        "assignees": assignees,
+        "description_text": html_to_text(issue.get("description_html")),
+        "description_html": issue.get("description_html"),
+        "comments": [
+            {
+                "id": c.get("id"),
+                "created_at": c.get("created_at"),
+                "actor": member_map.get(c.get("actor"), {}).get("display_name") or c.get("actor"),
+                "text": html_to_text(c.get("comment_html")),
+            }
+            for c in comments
+        ],
+        "attachments": downloaded
+        or [
+            {
+                "id": a.get("id"),
+                "name": (a.get("attributes") or {}).get("name"),
+                "type": (a.get("attributes") or {}).get("type"),
+                "size": a.get("size"),
+            }
+            for a in attachments
+        ],
+        "modules": [serialize_module(m, include_description=True) for m in matched_modules],
+        "cycles": [
+            {
+                "id": c.get("id"),
+                "name": c.get("name"),
+                "start_date": c.get("start_date"),
+                "end_date": c.get("end_date"),
+            }
+            for c in matched_cycles
+        ],
+        "parent": parent_issue,
+        "project_modules_index": [
+            serialize_module(m, include_description=False) for m in all_modules
+        ],
+    }
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"=== 工作项：{result['issue_key']} ===")
+    print(f"标题: {result['title']}")
+    print(f"项目: {result['project_name']} ({result['project_id']})")
+    print(f"链接: {result['browse_url']}")
+    print(f"状态: {result['state']['name']} [{result['state']['group']}] | 优先级: {result['priority']}")
+    print(f"日期: 开始={issue.get('start_date') or '未设置'} | 截止={issue.get('target_date') or '未设置'}")
+    if state_transition_msg:
+        print(f"自动流转: {state_transition_msg}")
+    print(f"经办人: {', '.join(assignees) if assignees else '未分配'}")
+    if result["cycles"]:
+        cyc_str = ", ".join(
+            f"{c['name']} ({(c.get('start_date') or '')[:10] or '-'} ~ {(c.get('end_date') or '')[:10] or '-'})"
+            for c in result["cycles"]
+        )
+        print(f"所属周期: {cyc_str}")
+    if result["parent"]:
+        p = result["parent"]
+        print(f"父工作项: {p['key']}" + (f" {p['title']}" if p.get("title") else ""))
+    label_names = ", ".join(lb["name"] for lb in result["labels"] if lb.get("name"))
+    print(f"标签: {label_names or '未打标签'}")
+    if result["available_labels"]:
+        avail_label_names = ", ".join(
+            lb["name"] for lb in result["available_labels"] if lb.get("name")
+        )
+        print(f"可用标签: {avail_label_names}")
+    if not args.no_modules:
+        mod_names = ", ".join(m["name"] for m in result["modules"] if m.get("name"))
+        print(f"所属模块: {mod_names or '未归属模块'}")
+    print(f"可用状态: {', '.join(s['name'] for s in result['available_states'])}")
+    print("\n--- 需求描述 ---")
+    print(result["description_text"] or "(无描述)")
+
+    if not args.no_modules:
+        proj_ref = identifier or pid
+        if result["modules"]:
+            print(f"\n--- 所属模块上下文 ({len(result['modules'])}) ---")
+            for m in result["modules"]:
+                grp_tag = f" | 分组: {m['group']}" if m.get("group") else ""
+                print(f"\n## {m['name']} [{m.get('status') or 'unknown'}]{grp_tag}")
+                print(m.get("description") or "(该模块暂无详细说明)")
+            print(
+                f"\n（提示：如需查阅【边界】中提到的关联模块，可运行: "
+                f'plane_cli.py modules {proj_ref} --name "<模块名>"）'
+            )
+        elif result["project_modules_index"]:
+            print(
+                f"\n--- 项目最新模块目录（当前工作项未归属模块，共 {len(result['project_modules_index'])} 个） ---"
+            )
+            for m in result["project_modules_index"]:
+                grp = f"[{m['group']}] " if m.get("group") else ""
+                brief = f" — {m['brief']}" if m.get("brief") else ""
+                print(f"- {grp}{m['name']} ({m.get('status') or 'unknown'}){brief}")
+            print(
+                f"（提示：可运行 plane_cli.py modules {proj_ref} --name \"<模块名>\" 查看完整模块约束与代码入口）"
+            )
+
+    if result["attachments"]:
+        print("\n--- 附件 / 截图 ---")
+        for a in result["attachments"]:
+            loc = a.get("local_path") or "(未下载)"
+            print(f"- {a.get('name')} ({a.get('type')}, {a.get('size')} bytes) -> {loc}")
+
+    if result["comments"]:
+        print(f"\n--- 历史评论 ({len(result['comments'])}) ---")
+        for c in result["comments"]:
+            print(f"[{c['created_at']}] {c['actor']}: {c['text']}")
+    return 0
+
+
+def cmd_state(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    issue = client.resolve_issue(kind, val, args.project)
+    pid = issue["project"]
+    issue_id = issue["id"]
+    chosen = resolve_state(client, pid, args.state)
+
+    patch_payload: dict[str, Any] = {"state": chosen["id"]}
+    date_updates = compute_date_updates(issue, chosen.get("group"))
+    patch_payload.update(date_updates)
+
+    updated = client.request(
+        "PATCH",
+        f"/projects/{pid}/issues/{issue_id}/",
+        payload=patch_payload,
+    )
+    date_info = f" | 日期: {date_updates}" if date_updates else ""
+    print(
+        f"状态已更新: {val} -> {chosen['name']} ({chosen['id']}){date_info} | updated_at={updated.get('updated_at')}"
+    )
+    return 0
+
+
+def cmd_advance(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    issue = client.resolve_issue(kind, val, args.project)
+    pid = issue["project"]
+    issue_id = issue["id"]
+    advanced, msg = advance_issue_stage(client, issue, args.stage)
+    if advanced:
+        print(f"状态已推进 [{args.stage}]: {val} ({msg}) | state_id={advanced['id']}")
+    else:
+        print(f"状态未变更 [{args.stage}]: {val} ({msg})")
+
+    add_q = parse_label_args(args.add_label)
+    remove_q = parse_label_args(args.remove_label)
+    if add_q or remove_q:
+        all_labels = get_project_labels(client, pid)
+        new_ids, added, removed = compute_updated_labels(
+            issue.get("labels") or [], all_labels, add_q, remove_q
+        )
+        if added or removed:
+            client.request(
+                "PATCH",
+                f"/projects/{pid}/issues/{issue_id}/",
+                payload={"labels": new_ids},
+            )
+            parts: list[str] = []
+            if added:
+                parts.append("+" + ", +".join(added))
+            if removed:
+                parts.append("-" + ", -".join(removed))
+            print(f"标签已更新: {val} ({' | '.join(parts)})")
+        else:
+            print(f"标签无变更: {val}")
+    return 0
+
+
+def cmd_comment(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    if args.file:
+        raw_text = Path(args.file).read_text(encoding="utf-8")
+    elif args.text:
+        raw_text = args.text
+    else:
+        raise ValueError("必须提供 --text 或 --file")
+
+    issue = client.resolve_issue(kind, val, args.project)
+    pid = issue["project"]
+    issue_id = issue["id"]
+
+    created = client.request(
+        "POST",
+        f"/projects/{pid}/issues/{issue_id}/comments/",
+        payload={"comment_html": text_to_html(raw_text)},
+    )
+    print(f"评论发表成功: comment_id={created.get('id')} | created_at={created.get('created_at')}")
+    return 0
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    issue = client.resolve_issue(kind, val, args.project)
+    pid = issue["project"]
+    issue_id = issue["id"]
+
+    uploaded = [upload_attachment(client, pid, issue_id, Path(p)) for p in args.files]
+    for item in uploaded:
+        print(
+            f"附件上传成功: {item['name']} ({item['size']} bytes) | id={item['id']} | url={item['asset_url']}"
+        )
+
+    if args.comment:
+        comment_html = f"<p>{format_inline_markup(args.comment)}</p>" + build_image_blocks(uploaded)
+        created = client.request(
+            "POST",
+            f"/projects/{pid}/issues/{issue_id}/comments/",
+            payload={"comment_html": comment_html},
+        )
+        print(f"配图评论发表成功: comment_id={created.get('id')}")
+    return 0
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    issue = client.resolve_issue(kind, val, args.project)
+    pid = issue["project"]
+    issue_id = issue["id"]
+
+    uploaded_images: list[dict[str, Any]] = []
+    for img in args.image or []:
+        uploaded_images.append(upload_attachment(client, pid, issue_id, Path(img)))
+
+    file_list: list[str] = []
+    for raw in args.files or []:
+        file_list.extend(x.strip() for x in re.split(r"[,;，；\n]+", raw) if x.strip())
+
+    checked_count = 0
+    patch_payload: dict[str, Any] = {}
+    if args.check_criteria:
+        new_html, checked_count = check_acceptance_boxes(issue.get("description_html") or "")
+        if checked_count > 0:
+            patch_payload["description_html"] = new_html
+
+    chosen_state = None
+    target_group = "completed"
+    keep_target = args.keep_target_date
+    if args.mode == "qa":
+        keep_target = True
+        if args.state and args.state.strip().lower() != "none":
+            chosen_state = resolve_state(client, pid, args.state)
+        elif args.state is None:
+            all_states = get_project_states(client, pid)
+            chosen_state = find_qa_state(all_states)
+            if not chosen_state:
+                names = ", ".join(s.get("name") or "" for s in all_states)
+                raise RuntimeError(
+                    f"项目未配置「待测试/待验收」状态，请显式传入 --state。当前可用状态: {names}"
+                )
+        if chosen_state:
+            patch_payload["state"] = chosen_state["id"]
+            target_group = chosen_state.get("group") or "started"
+    else:
+        effective_state = args.state if args.state is not None else "Done"
+        if effective_state.strip().lower() != "none":
+            chosen_state = resolve_state(client, pid, effective_state)
+            patch_payload["state"] = chosen_state["id"]
+            target_group = chosen_state.get("group") or "completed"
+
+    date_updates = compute_date_updates(
+        issue,
+        target_group,
+        keep_target_date=keep_target,
+    )
+    patch_payload.update(date_updates)
+
+    added_labels: list[str] = []
+    removed_labels: list[str] = []
+    add_q = parse_label_args(args.add_label)
+    remove_q = parse_label_args(args.remove_label)
+    if add_q or remove_q:
+        all_labels = get_project_labels(client, pid)
+        new_label_ids, added_labels, removed_labels = compute_updated_labels(
+            issue.get("labels") or [], all_labels, add_q, remove_q
+        )
+        if added_labels or removed_labels:
+            patch_payload["labels"] = new_label_ids
+
+    final_start = date_updates.get("start_date") or issue.get("start_date")
+    final_target = date_updates.get("target_date") or issue.get("target_date")
+
+    commit_info = args.commit or (read_git_context() if args.auto_git else None)
+    comment_html = build_delivery_html(
+        summary=args.summary,
+        files=file_list,
+        test_result=args.test,
+        commit_info=commit_info,
+        notes=args.notes,
+        uploaded_images=uploaded_images,
+        start_date=final_start,
+        target_date=final_target,
+    )
+    comment = client.request(
+        "POST",
+        f"/projects/{pid}/issues/{issue_id}/comments/",
+        payload={"comment_html": comment_html},
+    )
+
+    if patch_payload:
+        client.request("PATCH", f"/projects/{pid}/issues/{issue_id}/", payload=patch_payload)
+
+    print(f"闭环完成: {val}")
+    print(f"- 交付评论: comment_id={comment.get('id')}")
+    if uploaded_images:
+        print(f"- 验证截图: 已上传 {len(uploaded_images)} 个附件")
+    if args.check_criteria:
+        print(f"- 验收勾选: 已将 {checked_count} 项 [ ] 更新为 [x]")
+    if chosen_state:
+        print(f"- 状态流转: 已更新为 {chosen_state['name']} ({chosen_state['id']})")
+    if added_labels or removed_labels:
+        parts: list[str] = []
+        if added_labels:
+            parts.append("+" + ", +".join(added_labels))
+        if removed_labels:
+            parts.append("-" + ", -".join(removed_labels))
+        print(f"- 标签变更: {' | '.join(parts)}")
+    if final_start or final_target:
+        print(f"- 计划日期: {final_start or '-'} ~ {final_target or '-'}")
+    return 0
+
+
+def cmd_label(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    issue = client.resolve_issue(kind, val, args.project)
+    pid = issue["project"]
+    issue_id = issue["id"]
+    all_labels = get_project_labels(client, pid)
+    label_map = {lb["id"]: lb for lb in all_labels if lb.get("id")}
+
+    add_q = parse_label_args(args.add)
+    remove_q = parse_label_args(args.remove)
+
+    if not add_q and not remove_q:
+        cur_ids = issue.get("labels") or []
+        cur_names = [label_map.get(lid, {}).get("name") or lid for lid in cur_ids]
+        print(f"=== 工作项标签：{val} ===")
+        print(f"当前标签: {', '.join(cur_names) if cur_names else '未打标签'}")
+        print(f"\n--- 项目可用标签 ({len(all_labels)}) ---")
+        for lb in all_labels:
+            desc = f" — {lb['description']}" if lb.get("description") else ""
+            print(f"- {lb.get('name')} ({lb.get('color') or '-'}){desc}")
+        return 0
+
+    new_ids, added, removed = compute_updated_labels(
+        issue.get("labels") or [], all_labels, add_q, remove_q
+    )
+    if added or removed:
+        client.request(
+            "PATCH",
+            f"/projects/{pid}/issues/{issue_id}/",
+            payload={"labels": new_ids},
+        )
+        final_names = [label_map.get(lid, {}).get("name") or lid for lid in new_ids]
+        parts: list[str] = []
+        if added:
+            parts.append("+" + ", +".join(added))
+        if removed:
+            parts.append("-" + ", -".join(removed))
+        print(
+            f"标签已更新: {val} ({' | '.join(parts)}) | 当前标签: {', '.join(final_names) or '无'}"
+        )
+    else:
+        cur_names = [label_map.get(lid, {}).get("name") or lid for lid in new_ids]
+        print(f"标签无变更: {val} | 当前标签: {', '.join(cur_names) or '无'}")
+    return 0
+
+
+def cmd_modules(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    if not ws:
+        raise ValueError("未配置 default_workspace，请通过 --workspace 指定")
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    identifier = project.get("identifier") or pid
+    raw_modules = get_project_modules(client, pid)
+
+    names_filter = [n.strip().lower() for n in (args.name or []) if n and n.strip()]
+    if names_filter:
+        selected = [
+            m
+            for m in raw_modules
+            if any(
+                q == (m.get("name") or "").strip().lower()
+                or q in (m.get("name") or "").strip().lower()
+                or q == (m.get("id") or "").lower()
+                for q in names_filter
+            )
+        ]
+    else:
+        selected = raw_modules
+
+    show_details = bool(names_filter or args.all_details)
+    items = [serialize_module(m, include_description=show_details) for m in selected]
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "workspace": ws,
+                    "project_id": pid,
+                    "project_identifier": identifier,
+                    "project_name": project.get("name"),
+                    "total_modules": len(raw_modules),
+                    "matched_modules": len(items),
+                    "modules": items,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(
+        f"=== 项目最新模块：{project.get('name')} ({identifier}) | 共 {len(raw_modules)} 个"
+        + (f"，匹配 {len(items)} 个" if names_filter else "")
+        + " ==="
+    )
+    if not items:
+        if names_filter:
+            avail = ", ".join(m.get("name") or "" for m in raw_modules)
+            print(f"未找到匹配的模块（筛选: {', '.join(args.name)}）。当前可用模块: {avail}")
+        else:
+            print("（该项目暂未创建任何模块）")
+        return 0
+
+    if show_details:
+        for m in items:
+            grp_tag = f" | 分组: {m['group']}" if m.get("group") else ""
+            issues_tag = (
+                f" | 工作项: {m.get('completed_issues') or 0}/{m.get('total_issues') or 0}"
+                if m.get("total_issues") is not None
+                else ""
+            )
+            print(f"\n## {m['name']} [{m.get('status') or 'unknown'}]{grp_tag}{issues_tag}")
+            print(m.get("description") or "(该模块暂无详细说明)")
+    else:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for m in items:
+            grp = m.get("group") or "未分组"
+            grouped.setdefault(grp, []).append(m)
+        for grp, mods in grouped.items():
+            print(f"\n### {grp} ({len(mods)})")
+            for m in mods:
+                issues_tag = (
+                    f" [{m.get('completed_issues') or 0}/{m.get('total_issues') or 0}]"
+                    if m.get("total_issues") is not None
+                    else ""
+                )
+                brief = f" — {m['brief']}" if m.get("brief") else ""
+                print(f"- {m['name']} ({m.get('status') or 'unknown'}){issues_tag}{brief}")
+        print(
+            f'\n（提示：运行 plane_cli.py modules {identifier} --name "<模块名>" 查看指定模块完整资料）'
+        )
+    return 0
+
+
+def cmd_meta(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    if not ws:
+        raise ValueError("未配置 default_workspace，请通过 --workspace 指定")
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    identifier = project.get("identifier") or pid
+
+    states = get_project_states(client, pid)
+    labels = get_project_labels(client, pid)
+    modules = [serialize_module(m, include_description=False) for m in get_project_modules(client, pid)]
+    cycles = get_project_cycles(client, pid)
+    members = get_project_members(client, pid)
+
+    payload = {
+        "workspace": ws,
+        "project_id": pid,
+        "project_identifier": identifier,
+        "project_name": project.get("name"),
+        "states": [
+            {"id": s.get("id"), "name": s.get("name"), "group": s.get("group")} for s in states
+        ],
+        "labels": [
+            {
+                "id": lb.get("id"),
+                "name": lb.get("name"),
+                "color": lb.get("color"),
+                "description": lb.get("description") or "",
+            }
+            for lb in labels
+        ],
+        "modules": modules,
+        "cycles": [
+            {
+                "id": c.get("id"),
+                "name": c.get("name"),
+                "start_date": c.get("start_date"),
+                "end_date": c.get("end_date"),
+                "completed_issues": c.get("completed_issues"),
+                "total_issues": c.get("total_issues"),
+            }
+            for c in cycles
+        ],
+        "members": [
+            {
+                "id": m.get("id"),
+                "display_name": m.get("display_name") or m.get("first_name") or m.get("email"),
+                "email": m.get("email"),
+            }
+            for m in members
+        ],
+    }
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"=== 项目远程元数据：{project.get('name')} ({identifier}) ===")
+    print(
+        "可用状态: "
+        + (", ".join(f"{s['name']}[{s['group']}]" for s in payload["states"]) or "(无)")
+    )
+    print(
+        "可用标签（严格以此为准，禁自造）: "
+        + (", ".join(lb["name"] for lb in payload["labels"]) or "(无)")
+    )
+    print(
+        "项目成员: "
+        + (", ".join(m["display_name"] for m in payload["members"]) or "(无)")
+    )
+    print(f"\n--- 周期 ({len(payload['cycles'])}) ---")
+    if payload["cycles"]:
+        for c in payload["cycles"]:
+            s_dt = (c.get("start_date") or "")[:10] or "-"
+            e_dt = (c.get("end_date") or "")[:10] or "-"
+            print(
+                f"- {c['name']} ({s_dt} ~ {e_dt}) [{c.get('completed_issues') or 0}/{c.get('total_issues') or 0}]"
+            )
+    else:
+        print("(无)")
+
+    print(f"\n--- 模块目录 ({len(payload['modules'])}) ---")
+    if payload["modules"]:
+        for m in payload["modules"]:
+            grp = f"[{m['group']}] " if m.get("group") else ""
+            brief = f" — {m['brief']}" if m.get("brief") else ""
+            print(f"- {grp}{m['name']} ({m.get('status') or 'unknown'}){brief}")
+    else:
+        print("(无)")
+    return 0
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    if not ws:
+        raise ValueError("未配置 default_workspace，请通过 --workspace 指定")
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    identifier = project.get("identifier") or pid
+
+    if args.body_file:
+        raw_body = Path(args.body_file).read_text(encoding="utf-8")
+    else:
+        raw_body = args.body or ""
+
+    if args.comment_file:
+        raw_comment = Path(args.comment_file).read_text(encoding="utf-8")
+    else:
+        raw_comment = args.comment or ""
+
+    # 1. 解析并校验所有远程元数据（任意不合法项在写库前立即拦截）
+    states = get_project_states(client, pid)
+    if args.state:
+        chosen_state = resolve_state(client, pid, args.state)
+    else:
+        unstarted = [s for s in states if (s.get("group") or "").lower() == "unstarted"]
+        chosen_state = unstarted[0] if unstarted else (states[0] if states else None)
+
+    label_queries = parse_label_args(args.label)
+    chosen_labels: list[dict[str, Any]] = []
+    if label_queries:
+        all_labels = get_project_labels(client, pid)
+        for q in label_queries:
+            lb = resolve_label(all_labels, q)
+            if all(x["id"] != lb["id"] for x in chosen_labels):
+                chosen_labels.append(lb)
+
+    module_queries = parse_label_args(args.module)
+    chosen_modules: list[dict[str, Any]] = []
+    if module_queries:
+        all_modules = get_project_modules(client, pid)
+        for q in module_queries:
+            m = resolve_module(all_modules, q)
+            if all(x["id"] != m["id"] for x in chosen_modules):
+                chosen_modules.append(m)
+
+    chosen_cycle: dict[str, Any] | None = None
+    if args.cycle:
+        all_cycles = get_project_cycles(client, pid)
+        chosen_cycle = resolve_cycle(all_cycles, args.cycle)
+
+    assignee_queries = parse_label_args(args.assignee)
+    chosen_assignees: list[dict[str, Any]] = []
+    if assignee_queries:
+        all_members = get_project_members(client, pid)
+        for q in assignee_queries:
+            mb = resolve_member(all_members, q)
+            if all(x["id"] != mb["id"] for x in chosen_assignees):
+                chosen_assignees.append(mb)
+
+    image_paths = [Path(p) for p in (args.image or [])]
+    for p in image_paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"附件文件不存在: {p}")
+
+    body_char_count = len(re.sub(r"\s+", "", raw_body))
+
+    if args.dry_run:
+        preview = {
+            "dry_run": True,
+            "project": f"{project.get('name')} ({identifier})",
+            "title": args.title.strip(),
+            "priority": args.priority,
+            "state": chosen_state.get("name") if chosen_state else None,
+            "labels": [lb.get("name") for lb in chosen_labels],
+            "modules": [m.get("name") for m in chosen_modules],
+            "cycle": chosen_cycle.get("name") if chosen_cycle else None,
+            "assignees": [
+                m.get("display_name") or m.get("first_name") or m.get("email")
+                for m in chosen_assignees
+            ],
+            "images": [str(p) for p in image_paths],
+            "body_char_count": body_char_count,
+            "body": raw_body.strip(),
+            "has_initial_comment": bool(raw_comment.strip()),
+        }
+        if args.json:
+            print(json.dumps(preview, ensure_ascii=False, indent=2))
+            return 0
+        print("=== 新建工作项预览（Dry Run，未写入 Plane）===")
+        print(f"项目: {preview['project']}")
+        print(f"标题: {preview['title']}")
+        print(f"状态: {preview['state'] or '(默认)'} | 优先级: {preview['priority']}")
+        print(f"标签: {', '.join(preview['labels']) or '未打标签'}")
+        print(f"模块: {', '.join(preview['modules']) or '未归属'}")
+        print(f"周期: {preview['cycle'] or '未关联'}")
+        print(f"负责人: {', '.join(preview['assignees']) or '未分配'}")
+        if image_paths:
+            print(f"拟上传附件: {', '.join(p.name for p in image_paths)}")
+        warn = " [提示：正文超过 400 字，建议精简，将排查细节移至首条评论]" if body_char_count > 400 else ""
+        print(f"\n--- 精简正文（{body_char_count} 字）{warn} ---")
+        print(preview["body"] or "(无正文)")
+        if raw_comment.strip():
+            print("\n--- 首条外置评论（不污染正文）---")
+            print(raw_comment.strip())
+        return 0
+
+    # 2. 创建工作项
+    desc_html = text_to_html(raw_body) if raw_body.strip() else "<p></p>"
+    create_payload: dict[str, Any] = {
+        "name": args.title.strip(),
+        "description_html": desc_html,
+        "priority": args.priority,
+    }
+    if chosen_state:
+        create_payload["state"] = chosen_state["id"]
+    if chosen_labels:
+        create_payload["labels"] = [lb["id"] for lb in chosen_labels]
+    if chosen_assignees:
+        create_payload["assignees"] = [m["id"] for m in chosen_assignees]
+
+    created = client.request("POST", f"/projects/{pid}/issues/", payload=create_payload)
+    issue_id = created["id"]
+    seq = created.get("sequence_id")
+    issue_key = f"{identifier}-{seq}" if identifier and seq else issue_id
+    browse_url = f"{cfg['base_url']}/{ws}/browse/{issue_key}/"
+
+    # 3. 上传附件并内嵌图片到正文
+    uploaded_items: list[dict[str, Any]] = []
+    for p in image_paths:
+        uploaded_items.append(upload_attachment(client, pid, issue_id, p))
+    if uploaded_items:
+        updated_html = desc_html + build_image_blocks(uploaded_items)
+        client.request(
+            "PATCH",
+            f"/projects/{pid}/issues/{issue_id}/",
+            payload={"description_html": updated_html},
+        )
+
+    # 4. 关联模块
+    for m in chosen_modules:
+        client.request(
+            "POST",
+            f"/projects/{pid}/modules/{m['id']}/module-issues/",
+            payload={"issues": [issue_id]},
+        )
+
+    # 5. 关联周期
+    if chosen_cycle:
+        client.request(
+            "POST",
+            f"/projects/{pid}/cycles/{chosen_cycle['id']}/cycle-issues/",
+            payload={"issues": [issue_id]},
+        )
+
+    # 6. 可选发表首条外置线索评论
+    initial_comment_id: str | None = None
+    if raw_comment.strip():
+        c_res = client.request(
+            "POST",
+            f"/projects/{pid}/issues/{issue_id}/comments/",
+            payload={"comment_html": text_to_html(raw_comment)},
+        )
+        initial_comment_id = c_res.get("id")
+
+    out = {
+        "issue_key": issue_key,
+        "issue_id": issue_id,
+        "browse_url": browse_url,
+        "title": args.title.strip(),
+        "state": chosen_state.get("name") if chosen_state else None,
+        "priority": args.priority,
+        "labels": [lb.get("name") for lb in chosen_labels],
+        "modules": [m.get("name") for m in chosen_modules],
+        "cycle": chosen_cycle.get("name") if chosen_cycle else None,
+        "uploaded_attachments": len(uploaded_items),
+        "initial_comment_id": initial_comment_id,
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"工作项创建成功: {issue_key}")
+    print(f"- 标题: {out['title']}")
+    print(f"- 链接: {browse_url}")
+    print(f"- 状态: {out['state']} | 优先级: {out['priority']}")
+    if out["labels"]:
+        print(f"- 标签: {', '.join(out['labels'])}")
+    if out["modules"]:
+        print(f"- 模块: {', '.join(out['modules'])}")
+    if out["cycle"]:
+        print(f"- 周期: {out['cycle']}")
+    if uploaded_items:
+        print(f"- 附件/内嵌图: 已上传 {len(uploaded_items)} 个")
+    if initial_comment_id:
+        print(f"- 首条线索评论: comment_id={initial_comment_id}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Plane 工作项需求拉取、传图与闭环交付 CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_fetch = sub.add_parser("fetch", help="拉取指定工作项详情、所属模块上下文、评论与截图附件")
+    p_fetch.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
+    p_fetch.add_argument("--workspace", help="工作区标识（默认读配置）")
+    p_fetch.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_fetch.add_argument("--out-dir", help="附件下载目录（默认系统临时目录）")
+    p_fetch.add_argument("--images-only", action="store_true", help="仅下载图片类型附件")
+    p_fetch.add_argument("--no-download", action="store_true", help="不下载附件文件")
+    p_fetch.add_argument("--no-modules", action="store_true", help="跳过动态拉取所属模块上下文")
+    p_fetch.add_argument(
+        "--stage",
+        choices=["plan", "start"],
+        help="拉取时顺带安全推进状态（plan->Todo/待实现，start->In Progress/开发中，仅向前流转）",
+    )
+    p_fetch.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_fetch.set_defaults(func=cmd_fetch)
+
+    p_modules = sub.add_parser("modules", help="实时查询指定项目的最新模块列表或指定模块完整资料")
+    p_modules.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_modules.add_argument(
+        "--name",
+        action="append",
+        help="按模块名称（支持模糊匹配）或 UUID 筛选并输出完整说明（可多次传入）",
+    )
+    p_modules.add_argument("--all-details", action="store_true", help="输出全部模块的完整说明")
+    p_modules.add_argument("--workspace", help="工作区标识（默认读配置）")
+    p_modules.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_modules.set_defaults(func=cmd_modules)
+
+    p_meta = sub.add_parser("meta", help="一键拉取项目最新远程元数据（状态/标签/模块/周期/成员）")
+    p_meta.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_meta.add_argument("--workspace", help="工作区标识（默认读配置）")
+    p_meta.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_meta.set_defaults(func=cmd_meta)
+
+    p_create = sub.add_parser("create", help="规范化创建工作项（支持传图、挂模块/周期/标签与首条线索评论）")
+    p_create.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_create.add_argument("--title", required=True, help="工作项标题（如 [缺陷] 触发条件与异常现象）")
+    p_create.add_argument("--body", help="工作项精简正文（支持 Markdown 或 HTML）")
+    p_create.add_argument("--body-file", help="从文件读取工作项正文")
+    p_create.add_argument(
+        "--priority",
+        default="medium",
+        choices=["urgent", "high", "medium", "low", "none"],
+        help="优先级（默认 medium）",
+    )
+    p_create.add_argument("--state", help="初始状态名/group/UUID（默认自动匹配 unstarted 即 待开始）")
+    p_create.add_argument("--label", action="append", help="远程已有标签（逗号分隔或多次传入，严禁自造）")
+    p_create.add_argument("--module", action="append", help="归属模块名称或 UUID（逗号分隔或多次传入）")
+    p_create.add_argument("--cycle", help="关联周期名称或 UUID")
+    p_create.add_argument("--assignee", action="append", help="负责人显示名/邮箱/UUID")
+    p_create.add_argument("--image", action="append", help="本地截图或附件路径（可多次传入，自动内嵌正文）")
+    p_create.add_argument("--comment", help="可选首条评论（用于外置深度排查线索，不污染正文）")
+    p_create.add_argument("--comment-file", help="从文件读取首条外置评论")
+    p_create.add_argument("--dry-run", action="store_true", help="仅校验远程元数据并预览，不实际写入 Plane")
+    p_create.add_argument("--workspace", help="工作区标识（默认读配置）")
+    p_create.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_create.set_defaults(func=cmd_create)
+
+    p_advance = sub.add_parser("advance", help="按执行阶段安全向前推进工作项状态（单向不回退）")
+    p_advance.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
+    p_advance.add_argument(
+        "stage",
+        choices=["plan", "start", "test", "done"],
+        help="执行阶段：plan(待开始)、start(进行中)、test(待测试)、done(已完成)",
+    )
+    p_advance.add_argument("--add-label", action="append", help="顺带添加标签（支持逗号分隔或多次传入）")
+    p_advance.add_argument("--remove-label", action="append", help="顺带移除标签（如 需评审，支持逗号分隔或多次传入）")
+    p_advance.add_argument("--workspace", help="工作区标识")
+    p_advance.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_advance.set_defaults(func=cmd_advance)
+
+    p_label = sub.add_parser("label", help="查看或增删指定工作项的标签")
+    p_label.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
+    p_label.add_argument("--add", action="append", help="添加标签（名称或 UUID，支持逗号分隔或多次传入）")
+    p_label.add_argument("--remove", action="append", help="移除标签（名称或 UUID，支持逗号分隔或多次传入）")
+    p_label.add_argument("--workspace", help="工作区标识")
+    p_label.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_label.set_defaults(func=cmd_label)
+
+    p_state = sub.add_parser("state", help="流转指定工作项的状态")
+    p_state.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
+    p_state.add_argument("state", help="目标状态名称（如 In Progress / Done / 开发中）或 UUID")
+    p_state.add_argument("--workspace", help="工作区标识")
+    p_state.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_state.set_defaults(func=cmd_state)
+
+    p_comment = sub.add_parser("comment", help="在指定工作项下发表交付/进展评论")
+    p_comment.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
+    p_comment.add_argument("--text", help="评论文本或 HTML")
+    p_comment.add_argument("--file", help="从文件读取评论文本或 HTML")
+    p_comment.add_argument("--workspace", help="工作区标识")
+    p_comment.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_comment.set_defaults(func=cmd_comment)
+
+    p_attach = sub.add_parser("attach", help="上传修复截图或文件到指定工作项附件区")
+    p_attach.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
+    p_attach.add_argument("files", nargs="+", help="要上传的本地文件路径")
+    p_attach.add_argument("--comment", help="上传后顺带发表一条图文说明评论")
+    p_attach.add_argument("--workspace", help="工作区标识")
+    p_attach.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_attach.set_defaults(func=cmd_attach)
+
+    p_close = sub.add_parser("close", help="一键闭环工作项：上传截图 + 发表交付评论 + 勾选验收项 + 流转状态")
+    p_close.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
+    p_close.add_argument("--summary", required=True, help="修复或优化摘要说明")
+    p_close.add_argument("--files", action="append", help="涉及修改的文件（可逗号分隔或多次传入）")
+    p_close.add_argument("--test", help="本地测试与验证结果说明")
+    p_close.add_argument("--commit", help="关联的 Git Commit 信息")
+    p_close.add_argument("--auto-git", action="store_true", help="自动读取当前目录最近一次 Git Commit")
+    p_close.add_argument("--notes", help="补充备注或遗留注意事项")
+    p_close.add_argument("--image", action="append", help="附带上传的验证截图路径（可多次传入）")
+    p_close.add_argument(
+        "--mode",
+        choices=["done", "qa"],
+        default="done",
+        help="交付模式：done(默认，流转至已完成并记录完成日期) 或 qa(提测交付，自动流转至待测试且不覆盖截止日期)",
+    )
+    p_close.add_argument(
+        "--state",
+        default=None,
+        help="目标流转状态（默认随 --mode 自动匹配 Done 或 待测试，传 none 可跳过改状态）",
+    )
+    p_close.add_argument("--add-label", action="append", help="闭环时顺带补打标签（支持逗号分隔或多次传入）")
+    p_close.add_argument("--remove-label", action="append", help="闭环时顺带移除标签（如 需评审，支持逗号分隔或多次传入）")
+    p_close.add_argument("--check-criteria", action="store_true", help="将正文验收标准 [ ] 同步勾选为 [x]")
+    p_close.add_argument("--keep-target-date", action="store_true", help="保留原有截止日期，不自动覆盖为今日完成日期")
+    p_close.add_argument("--workspace", help="工作区标识")
+    p_close.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_close.set_defaults(func=cmd_close)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

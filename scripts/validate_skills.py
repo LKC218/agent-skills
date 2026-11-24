@@ -47,6 +47,8 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str] | None:
             key, value = raw_line.split(":", 1)
             key = key.strip()
             value = value.strip().strip('"').strip("'")
+            if value in {">", ">-", "|", "|-"}:
+                value = ""
             meta[key] = value
             current_key = key
         elif current_key and raw_line.startswith((" ", "\t")):

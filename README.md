@@ -82,7 +82,10 @@ _（暂无）_
 
 ### `workflow/` — 研发协作与工作流
 
-_（暂无）_
+| 技能名称 | 路径 | 简介 |
+| --- | --- | --- |
+| `plane-work-item-exec` | [skills/workflow/plane-work-item-exec](skills/workflow/plane-work-item-exec/SKILL.md) | 按 Plane 工作项编号或链接拉取需求与截图附件，结合源码制定修复/优化计划，人工审核批准后执行改造并回写状态与评论 |
+| `plane-work-item-create` | [skills/workflow/plane-work-item-create](skills/workflow/plane-work-item-create/SKILL.md) | 将口述需求、缺陷反馈或截图规范化为精简 Plane 工作项，实时拉取远程元数据并经人工预览确认后一键建单 |
 
 ### `release/` — 构建与发布流水线
 
