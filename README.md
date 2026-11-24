@@ -11,6 +11,7 @@ agent-skills/
 ├── .editorconfig                 # 统一编码、缩进与换行符规范
 ├── .gitattributes                # 统一 Git 跨平台换行符与二进制文件策略
 ├── .gitignore                    # 忽略系统临时文件、IDE 配置、依赖与敏感信息
+├── AGENTS.md                     # 仓库自动化协作与中文推送规则
 ├── CONTRIBUTING.md               # 团队贡献与提交规范
 ├── README.md                     # 仓库总览与技能清单
 ├── docs/

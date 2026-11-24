@@ -37,13 +37,22 @@ python scripts/validate_skills.py
 
 ## 提交信息规范
 
-采用 Conventional Commits 格式：
+推送变更请遵循 `git-safe-publish` 技能流程，采用 Conventional Commits 格式，且**标题与正文统一使用简体中文**（专有名词与代码标识符除外）：
 
 - `feat(<skill-name>):` 新增技能或为技能增加能力
 - `fix(<skill-name>):` 修复技能说明或脚本缺陷
 - `docs:` 更新仓库或技能文档
 - `refactor:` 调整技能结构或脚本实现
 - `chore:` 仓库工程配置、模板、校验脚本维护
+
+示例：
+
+```text
+feat(3d): 新增 threejs-reference-scene 技能
+
+- 迁入技能正文、参考文档与验收脚本
+- 更新 README 技能清单并通过规范校验
+```
 
 ## 合并前自查清单
 
