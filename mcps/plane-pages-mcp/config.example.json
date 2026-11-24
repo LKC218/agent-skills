@@ -1,0 +1,7 @@
+{
+  "base_url": "http://192.168.31.13:8080",
+  "workspace_slug": "rx",
+  "email": "your-email@example.com",
+  "password": "your-plane-password",
+  "timeout": 30
+}

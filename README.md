@@ -23,6 +23,8 @@ agent-skills/
 ├── templates/
 │   └── skill-template/
 │       └── SKILL.md              # 标准技能模板
+├── mcps/                         # 团队共享的轻量 MCP Server（支持 uvx 直连）
+│   └── plane-pages-mcp/          # 自托管 Plane 社区版页面文档 MCP Server
 └── skills/
     ├── 3d/                       # 3D 建模、图形渲染与引擎（Three.js / Unity 等）
     ├── frontend/                 # 前端开发、UI/UX 与交互设计
@@ -95,6 +97,14 @@ _（暂无）_
 ### `general/` — 通用工具
 
 _（暂无）_
+
+## MCP 服务清单
+
+存放在 `mcps/<mcp-name>/`，支持团队成员通过 `uvx --from git+http://git.vicfun/RuiXuan/agent-skills.git#subdirectory=mcps/<mcp-name>` 零克隆直接接入。
+
+| MCP 名称 | 路径 | 简介 |
+| --- | --- | --- |
+| `plane-pages-mcp` | [mcps/plane-pages-mcp](mcps/plane-pages-mcp/README.md) | 面向自托管 Plane 社区版（CE）的页面文档 MCP Server，通过会话鉴权调用内部页面接口，支持 Markdown / 本地 `.md` 文件直建、读取、替换与归档页面 |
 
 ## 相关文档
 

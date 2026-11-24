@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "plane-pages-mcp"
+version = "0.1.0"
+description = "面向自托管 Plane 社区版（CE）的页面文档 MCP Server，通过会话鉴权调用内部页面接口实现创建、查询、更新与归档。"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27.0",
+    "markdown>=3.6",
+    "mcp>=2.0.0",
+]
+
+[project.scripts]
+plane-pages-mcp = "plane_pages_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/plane_pages_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
