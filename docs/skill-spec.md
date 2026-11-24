@@ -1,24 +1,28 @@
 # Agent Skill 编写规范
 
-本文档定义 `agent-skills` 仓库内技能的目录结构、元数据格式、编写原则与安全红线。
+本文档定义 `agent-skills` 仓库内技能的分类目录结构、元数据格式、编写原则与安全红线。
 
 ## 1. 目录结构规范
 
-每个技能必须作为独立子目录存放在 `skills/` 下：
+每个技能必须作为独立子目录存放在 `skills/<category>/` 下：
 
 ```text
 skills/
-└── <skill-name>/
-    ├── SKILL.md          # 必需：技能核心指令与 YAML frontmatter
-    ├── scripts/          # 可选：可执行辅助脚本（Python / Shell / PowerShell）
-    ├── references/       # 可选：较长的参考手册、API 说明、规范文档
-    ├── resources/        # 可选：静态模板、配置文件、样例数据
-    └── examples/         # 可选：典型输入输出或参考用例
+└── <category>/                 # 预设分类：3d / frontend / workflow / release / general
+    └── <skill-name>/
+        ├── SKILL.md            # 必需：技能核心指令与 YAML frontmatter
+        ├── agents/             # 可选：跨客户端元数据（如 openai.yaml）
+        ├── assets/             # 可选：前端/场景复用组件或静态资源
+        ├── scripts/            # 可选：可执行辅助脚本（Python / Shell / PowerShell）
+        ├── references/         # 可选：较长的参考手册、API 说明、规范文档
+        ├── resources/          # 可选：静态模板、配置文件、样例数据
+        └── examples/           # 可选：典型输入输出或参考用例
 ```
 
-### 命名规则
+### 命名与唯一性规则
 - 目录名必须为小写字母、数字与短横线（正则：`^[a-z0-9]+(?:-[a-z0-9]+)*$`）。
 - 长度建议控制在 3~48 个字符，语义清晰。
+- 技能名在全仓库内必须**跨分类全局唯一**，因为 `scripts/sync_skills.py` 在同步到 Agent 客户端时会将技能扁平化复制到 `<target>/<skill-name>/`。
 
 ## 2. `SKILL.md` 格式规范
 

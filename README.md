@@ -1,8 +1,10 @@
 # Agent Skills
 
-用于统一存放、版本管理、校验与共享团队及个人使用的 Agent Skills（智能体技能）。
+用于统一存放、分类管理、校验与共享团队及个人使用的 Agent Skills（智能体技能）。
 
 ## 目录结构
+
+仓库内部按**领域二级目录**组织，同步到各 Agent 客户端时由脚本自动**扁平化**为 `<client-skills>/<skill-name>/`，兼顾可读性与跨客户端兼容性。
 
 ```text
 agent-skills/
@@ -14,19 +16,18 @@ agent-skills/
 ├── docs/
 │   └── skill-spec.md             # Agent Skill 详细编写与安全规范
 ├── scripts/
-│   ├── new_skill.py              # 一键基于模板创建新技能骨架
-│   ├── validate_skills.py        # 校验 skills/ 下所有技能是否符合规范
-│   └── sync_skills.py            # 将仓库技能同步到本地 Agent 客户端目录
+│   ├── new_skill.py              # 按分类一键基于模板创建新技能骨架
+│   ├── validate_skills.py        # 校验分类、命名、重名、frontmatter 与违禁文件
+│   └── sync_skills.py            # 按分类或名称扁平同步技能到本地 Agent 客户端目录
 ├── templates/
 │   └── skill-template/
 │       └── SKILL.md              # 标准技能模板
 └── skills/
-    └── <skill-name>/             # 各独立技能目录（kebab-case）
-        ├── SKILL.md              # 必需：技能指令与 YAML frontmatter
-        ├── scripts/              # 可选：辅助脚本
-        ├── references/           # 可选：参考手册与规范文档
-        ├── resources/            # 可选：静态模板与数据资源
-        └── examples/             # 可选：示例输入输出
+    ├── 3d/                       # 3D 建模、图形渲染与引擎（Three.js / Unity 等）
+    ├── frontend/                 # 前端开发、UI/UX 与交互设计
+    ├── workflow/                 # Git、项目管理、团队协作规范
+    ├── release/                  # 打包、构建与自动化发布流水线
+    └── general/                  # 跨领域通用工具技能
 ```
 
 ## 快速开始
@@ -40,35 +41,56 @@ cd agent-skills
 
 ### 2. 新增技能
 
-使用脚手架按规范生成技能骨架：
+使用脚手架按指定分类生成技能骨架：
 
 ```powershell
-python scripts/new_skill.py my-new-skill --description "说明该技能的用途与触发场景" --with-dirs scripts references
+python scripts/new_skill.py my-new-skill --category 3d --description "说明该技能的用途与触发场景" --with-dirs scripts references
 ```
 
 ### 3. 校验规范
 
-提交前运行校验脚本，检查目录命名、frontmatter 完整性及违禁文件：
+提交前运行校验脚本，检查二级分类结构、全局技能名唯一性、frontmatter 完整性及违禁文件：
 
 ```powershell
 python scripts/validate_skills.py
 ```
 
-### 4. 同步到本地 Agent 客户端
+### 4. 扁平同步到本地 Agent 客户端
 
 ```powershell
 # 预览将同步的技能
 python scripts/sync_skills.py --target ~/.gemini/config/skills --dry-run
 
-# 同步全部技能（或使用 --skills 指定部分技能）
-python scripts/sync_skills.py --target ~/.gemini/config/skills
+# 仅同步指定分类（自动扁平化到目标目录）
+python scripts/sync_skills.py --category 3d --target ~/.gemini/config/skills
+
+# 仅同步指定技能到某个项目的 .agents/skills
+python scripts/sync_skills.py --skills threejs-reference-scene --target path/to/project/.agents/skills
 ```
 
 ## 技能清单
 
+### `3d/` — 3D 建模、渲染与引擎
+
 | 技能名称 | 路径 | 简介 |
 | --- | --- | --- |
-| _（暂无）_ | `skills/` | 待导入或新增技能 |
+| `threejs-reference-scene` | [skills/3d/threejs-reference-scene](skills/3d/threejs-reference-scene/SKILL.md) | 用 Three.js 根据概念图、多视图或尺寸基准程序化搭建场景，按截图修正轮廓/装配/动画并进行同机位视觉验收 |
+
+### `frontend/` — 前端与设计
+
+_（暂无）_
+
+### `workflow/` — 研发协作与工作流
+
+_（暂无）_
+
+### `release/` — 构建与发布流水线
+
+_（暂无）_
+
+### `general/` — 通用工具
+
+_（暂无）_
 
 ## 相关文档
 

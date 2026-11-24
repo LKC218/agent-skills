@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""根据标准模板快速创建新的 Agent Skill 目录。"""
+"""根据标准模板快速创建新的 Agent Skill 目录（skills/<category>/<skill-name>/）。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 SKILLS_DIR = ROOT_DIR / "skills"
 TEMPLATE_MD = ROOT_DIR / "templates" / "skill-template" / "SKILL.md"
 NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+CATEGORIES = ("3d", "frontend", "workflow", "release", "general")
 
 
 def to_title(skill_name: str) -> str:
@@ -19,8 +20,15 @@ def to_title(skill_name: str) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="创建符合仓库规范的新技能目录")
-    parser.add_argument("name", help="技能名称（kebab-case，例如 code-review-helper）")
+    parser = argparse.ArgumentParser(description="创建符合仓库分类规范的新技能目录")
+    parser.add_argument("name", help="技能名称（kebab-case，例如 threejs-reference-scene）")
+    parser.add_argument(
+        "-c",
+        "--category",
+        choices=CATEGORIES,
+        default="general",
+        help="所属分类目录（默认: general）",
+    )
     parser.add_argument(
         "-d",
         "--description",
@@ -30,7 +38,7 @@ def main() -> int:
     parser.add_argument(
         "--with-dirs",
         nargs="*",
-        choices=["scripts", "references", "resources", "examples"],
+        choices=["scripts", "references", "resources", "assets", "examples", "agents"],
         default=[],
         help="可选：一并创建的标准子目录",
     )
@@ -41,11 +49,13 @@ def main() -> int:
         print("ERROR: 技能名称必须为 kebab-case（仅小写字母、数字和短横线）。", file=sys.stderr)
         return 1
 
-    target_dir = SKILLS_DIR / skill_name
-    if target_dir.exists():
-        print(f"ERROR: 技能目录已存在: {target_dir}", file=sys.stderr)
-        return 1
+    # 检查跨分类重名
+    for cat_dir in SKILLS_DIR.iterdir():
+        if cat_dir.is_dir() and (cat_dir / skill_name).exists():
+            print(f"ERROR: 技能 '{skill_name}' 已存在于分类 '{cat_dir.name}' 中。", file=sys.stderr)
+            return 1
 
+    target_dir = SKILLS_DIR / args.category / skill_name
     if not TEMPLATE_MD.is_file():
         print(f"ERROR: 模板文件缺失: {TEMPLATE_MD}", file=sys.stderr)
         return 1

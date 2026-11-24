@@ -1,0 +1,4 @@
+interface:
+  display_name: "Three.js 参考图建模与视觉验收"
+  short_description: "按参考搭建三维场景，复现截图问题，核对组合机位、几何和动画"
+  default_prompt: "使用 $threejs-reference-scene 对照参考图处理当前三维场景，并用同机位截图核对结果。"
