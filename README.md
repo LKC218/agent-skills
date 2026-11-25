@@ -15,6 +15,7 @@ agent-skills/
 ├── CONTRIBUTING.md               # 团队贡献与提交规范
 ├── README.md                     # 仓库总览与技能清单
 ├── docs/
+│   ├── apps-code-map.md         # 技能与共享脚本导航
 │   └── skill-spec.md             # Agent Skill 详细编写与安全规范
 ├── scripts/
 │   ├── new_skill.py              # 按分类一键基于模板创建新技能骨架
@@ -87,8 +88,9 @@ _（暂无）_
 
 | 技能名称 | 路径 | 简介 |
 | --- | --- | --- |
-| `plane-work-item-exec` | [skills/workflow/plane-work-item-exec](skills/workflow/plane-work-item-exec/SKILL.md) | 按 Plane 工作项编号或链接拉取需求与截图附件，结合源码制定修复/优化计划，人工审核批准后执行改造并回写状态与评论 |
-| `plane-work-item-create` | [skills/workflow/plane-work-item-create](skills/workflow/plane-work-item-create/SKILL.md) | 将口述需求、缺陷反馈或截图规范化为精简 Plane 工作项，实时拉取远程元数据并经人工预览确认后一键建单 |
+| `plane-work-item-exec` | [skills/workflow/plane-work-item-exec](skills/workflow/plane-work-item-exec/SKILL.md) | 按编号或链接读取需求与附件，经审核实施并回写 Plane，支持收集箱升级以及工作项归属和版本周期维护 |
+| `plane-work-item-create` | [skills/workflow/plane-work-item-create](skills/workflow/plane-work-item-create/SKILL.md) | 将口述需求、缺陷反馈或截图整理成工作项，读取远程元数据，经人工预览确认后建单并按排期归入周期 |
+| `plane-cycle-release` | [skills/workflow/plane-cycle-release](skills/workflow/plane-cycle-release/SKILL.md) | 规范化管理 Plane 版本周期，支持批量分拣、已完成项盘点和发版结转，写入前预览确认 |
 
 ### `release/` — 构建与发布流水线
 
@@ -108,5 +110,6 @@ _（暂无）_
 
 ## 相关文档
 
+- 技能与共享脚本导航：[docs/apps-code-map.md](docs/apps-code-map.md)
 - 详细编写与安全规范：[docs/skill-spec.md](docs/skill-spec.md)
 - 贡献流程与自查清单：[CONTRIBUTING.md](CONTRIBUTING.md)

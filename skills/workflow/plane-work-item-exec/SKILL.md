@@ -40,6 +40,29 @@ description: >-
 
 ## 标准执行步骤
 
+### 第 0 步（按需）：收集箱（Intake）升级与元数据归属
+
+若目标工作项尚处于 Plane **收集箱（Intake / 待处理）**（直接 `fetch` 返回 `404` 或用户明确要求「升级为正式工作项」），先用 `intake` 一键接受升级，并可同步推进状态、归属模块与指派负责人：
+
+```powershell
+# 升级收集箱工作项为正式工作项，并一步流转进行中 + 指派负责人 + 归属模块
+python "$HOME/.gemini/config/skills/plane-work-item-exec/scripts/plane_cli.py" intake "<工作项编号，如 RX003-129>" `
+  --stage start `
+  --assignee "<负责人，如 LKC>" `
+  --module "<模块名，如 桌面客户端模块>"
+```
+
+对已存在的正式工作项，若「所属模块」为空或需要补充/调整负责人、周期、优先级，使用 `update` 子命令（支持模块名模糊匹配，严禁自定义新建标签）：
+
+```powershell
+# 补充模块归属与负责人（默认追加负责人，传 --replace-assignees 可覆盖）
+python "$HOME/.gemini/config/skills/plane-work-item-exec/scripts/plane_cli.py" update "<工作项编号或URL>" `
+  --module "<模块名，如 桌面客户端模块>" `
+  --assignee "<负责人，如 LKC>"
+```
+
+> **提示**：对于桌面端启动器内「设置 / 班级学生管理 / 工作台 / 下载安装」等界面与交互工作项，常规归属为 **`桌面客户端模块`**；若涉及实训成绩采集/统计数据模型则联动核对 **`学情与数据模块`**，涉及设计令牌/全局规范联动核对 **`UIUX模块`**。
+
 ### 第 1 步：拉取指定工作项需求、所属模块与附件（同步流转至计划/待实现状态）
 
 ```powershell
@@ -114,9 +137,12 @@ python "$HOME/.gemini/config/skills/plane-work-item-exec/scripts/plane_cli.py" c
   --image "<修复后验证截图路径>" `
   --add-label "<可选：经确认补打的标签，如 Bug,UI>" `
   --remove-label "<可选：需摘除的流转标签，如 需评审>" `
+  --cycle "<可选：若原工作项未归属周期，顺带补挂至当前活跃版本周期>" `
   --auto-git `
   --check-criteria
 ```
+
+> **版本周期防漏挂规则**：`close --mode done` 会在闭环后自动检查该工作项是否已归属版本周期；若未归属任何周期，终端会输出「周期防漏提醒」，请按需通过 `--cycle`（或事后 `update <编号> --cycle "<版本号>"`）补挂，确保每次版本更新都能完整统计该周期完成的工作项（周期管理与批量分类见 `plane-cycle-release` 技能；如需把误挂的待规划项移出周期，可执行 `update <编号> --remove-cycle`）。
 
 3. **闭环后模块地图防漂移提醒**：
    - 若本次改动完成了所属模块【C 端待开发】中的某条 P0/P1 事项，或改变了模块的对外接口、表结构与核心约束，在闭环汇报末尾主动提醒用户：**是否顺手更新对应 Plane 模块说明或设计文档**，防止模块地图随迭代过时。

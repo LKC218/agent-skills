@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -231,6 +231,71 @@ class PlaneClient:
             raise ValueError("使用工作项 UUID 时必须同时传入 --project <project_id>")
         return self.request("GET", f"/projects/{project_id}/issues/{value}/")
 
+    def request_api(
+        self,
+        method: str,
+        api_path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        """请求 /api/v1 根路径接口（如 /users/me/）。"""
+        url = f"{self.base_url}/api/v1{api_path}"
+        headers = {"X-API-Key": self.api_key}
+        data: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read()
+                return json.loads(body.decode("utf-8")) if body else {}
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Plane API {method} {api_path} 失败 ({exc.code}): {err_body}") from exc
+
+
+def fetch_all_pages(
+    client: PlaneClient,
+    path: str,
+    per_page: int = 100,
+    max_pages: int = 50,
+) -> list[dict[str, Any]]:
+    """自动处理 Plane REST API v1 游标分页，拉取完整列表。"""
+    results: list[dict[str, Any]] = []
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    sep = "&" if "?" in path else "?"
+    for _ in range(max_pages):
+        query = f"{path}{sep}per_page={per_page}"
+        if cursor:
+            query += f"&cursor={urllib.parse.quote(cursor)}"
+        res = client.request("GET", query)
+        if isinstance(res, list):
+            results.extend(item for item in res if isinstance(item, dict))
+            break
+        if not isinstance(res, dict):
+            break
+        items = res.get("results")
+        if isinstance(items, list):
+            results.extend(item for item in items if isinstance(item, dict))
+        next_cursor = res.get("next_cursor")
+        if not res.get("next_page_results") or not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(str(next_cursor))
+        cursor = str(next_cursor)
+    return results
+
+
+def get_current_user_id(client: PlaneClient) -> str | None:
+    """获取当前 API Key 对应的用户 UUID（用于创建周期默认 owned_by）。"""
+    try:
+        me = client.request_api("GET", "/users/me/")
+        if isinstance(me, dict) and me.get("id"):
+            return str(me["id"])
+    except Exception:
+        return None
+    return None
+
 
 def sanitize_filename(name: str) -> str:
     """清理附件文件名中的非法路径字符。"""
@@ -320,23 +385,30 @@ def resolve_cycle(cycles: list[dict[str, Any]], query: str) -> dict[str, Any]:
 
 
 def resolve_member(members: list[dict[str, Any]], query: str) -> dict[str, Any]:
-    """按 UUID、显示名、姓名或邮箱唯一匹配项目成员。"""
+    """按 UUID、显示名、姓名或邮箱唯一匹配项目成员（兼容嵌套 member 字段）。"""
     q = query.strip().lower()
+    normalized = [
+        m.get("member") if isinstance(m.get("member"), dict) else m
+        for m in members
+        if isinstance(m, dict)
+    ]
     matched = [
         m
-        for m in members
+        for m in normalized
         if q
         in {
             (m.get("id") or "").lower(),
             (m.get("display_name") or "").strip().lower(),
             (m.get("first_name") or "").strip().lower(),
+            (m.get("last_name") or "").strip().lower(),
+            (m.get("username") or "").strip().lower(),
             (m.get("email") or "").strip().lower(),
         }
     ]
     if len(matched) != 1:
         names = ", ".join(
             m.get("display_name") or m.get("first_name") or m.get("email") or m.get("id", "")
-            for m in members
+            for m in normalized
         )
         raise RuntimeError(f"未能唯一匹配成员 '{query}'，当前项目成员: {names or '(无)'}")
     return matched[0]
@@ -488,11 +560,10 @@ def find_issue_modules(
         if not mid:
             return None
         try:
-            res = client.request("GET", f"/projects/{project_id}/modules/{mid}/module-issues/")
-            items = res.get("results", res) if isinstance(res, dict) else res
+            items = fetch_all_pages(client, f"/projects/{project_id}/modules/{mid}/module-issues/")
             if any(
                 (it.get("id") == issue_id or it.get("issue") == issue_id)
-                for it in (items or [])
+                for it in items
                 if isinstance(it, dict)
             ):
                 return mod
@@ -527,11 +598,10 @@ def find_issue_cycles(
         if not cid:
             return None
         try:
-            res = client.request("GET", f"/projects/{project_id}/cycles/{cid}/cycle-issues/")
-            items = res.get("results", res) if isinstance(res, dict) else res
+            items = fetch_all_pages(client, f"/projects/{project_id}/cycles/{cid}/cycle-issues/")
             if any(
                 (it.get("id") == issue_id or it.get("issue") == issue_id)
-                for it in (items or [])
+                for it in items
                 if isinstance(it, dict)
             ):
                 return cyc
@@ -1342,6 +1412,34 @@ def cmd_close(args: argparse.Namespace) -> int:
     if patch_payload:
         client.request("PATCH", f"/projects/{pid}/issues/{issue_id}/", payload=patch_payload)
 
+    attached_cycle_name: str | None = None
+    missing_cycle_hint: str | None = None
+    if getattr(args, "cycle", None):
+        all_cycles = get_project_cycles(client, pid)
+        chosen_cycle = resolve_cycle(all_cycles, args.cycle)
+        client.request(
+            "POST",
+            f"/projects/{pid}/cycles/{chosen_cycle['id']}/cycle-issues/",
+            payload={"issues": [issue_id]},
+        )
+        attached_cycle_name = chosen_cycle.get("name") or chosen_cycle["id"]
+    elif args.mode == "done":
+        try:
+            all_cycles = get_project_cycles(client, pid)
+            existing_cycles = find_issue_cycles(client, pid, issue_id, cycles=all_cycles)
+            if not existing_cycles:
+                active_cycles = [c for c in all_cycles if classify_cycle_status(c) == "active"]
+                if active_cycles:
+                    active_names = ", ".join(c.get("name") or c.get("id", "") for c in active_cycles)
+                    missing_cycle_hint = (
+                        f"该工作项尚未归属任何版本周期（当前活跃周期: {active_names}），"
+                        f"可运行 update {val} --cycle \"<周期名>\" 补挂防漏统计"
+                    )
+                else:
+                    missing_cycle_hint = "该工作项尚未归属任何版本周期，建议核对是否需补挂至对应发版周期"
+        except Exception:
+            pass
+
     print(f"闭环完成: {val}")
     print(f"- 交付评论: comment_id={comment.get('id')}")
     if uploaded_images:
@@ -1357,8 +1455,12 @@ def cmd_close(args: argparse.Namespace) -> int:
         if removed_labels:
             parts.append("-" + ", -".join(removed_labels))
         print(f"- 标签变更: {' | '.join(parts)}")
+    if attached_cycle_name:
+        print(f"- 关联周期: {attached_cycle_name}")
     if final_start or final_target:
         print(f"- 计划日期: {final_start or '-'} ~ {final_target or '-'}")
+    if missing_cycle_hint:
+        print(f"- 周期防漏提醒: {missing_cycle_hint}")
     return 0
 
 
@@ -1798,6 +1900,1154 @@ def cmd_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def apply_issue_metadata_updates(
+    client: PlaneClient,
+    issue: dict[str, Any],
+    *,
+    modules_to_add: list[str] | None = None,
+    modules_to_remove: list[str] | None = None,
+    assignees: list[str] | None = None,
+    replace_assignees: bool = False,
+    cycle: str | None = None,
+    remove_cycle: bool = False,
+    priority: str | None = None,
+    add_labels: list[str] | None = None,
+    remove_labels: list[str] | None = None,
+) -> list[str]:
+    """为已有工作项应用模块归属、负责人、周期、优先级与标签更新，返回变更说明列表。"""
+    pid = issue["project"]
+    issue_id = issue["id"]
+    notes: list[str] = []
+    patch_payload: dict[str, Any] = {}
+
+    if priority:
+        patch_payload["priority"] = priority
+        notes.append(f"优先级 -> {priority}")
+
+    assignee_q = parse_label_args(assignees)
+    if assignee_q:
+        all_members = get_project_members(client, pid)
+        chosen_members: list[dict[str, Any]] = []
+        for q in assignee_q:
+            mb = resolve_member(all_members, q)
+            if all(x["id"] != mb["id"] for x in chosen_members):
+                chosen_members.append(mb)
+        existing_ids = [] if replace_assignees else list(issue.get("assignees") or [])
+        merged_ids = list(dict.fromkeys(existing_ids + [m["id"] for m in chosen_members]))
+        patch_payload["assignees"] = merged_ids
+        names = ", ".join(
+            m.get("display_name") or m.get("first_name") or m.get("email") or m["id"]
+            for m in chosen_members
+        )
+        notes.append(f"负责人 -> {names}")
+
+    add_q = parse_label_args(add_labels)
+    remove_q = parse_label_args(remove_labels)
+    if add_q or remove_q:
+        all_labels = get_project_labels(client, pid)
+        new_ids, added, removed = compute_updated_labels(
+            issue.get("labels") or [], all_labels, add_q, remove_q
+        )
+        if added or removed:
+            patch_payload["labels"] = new_ids
+            parts: list[str] = []
+            if added:
+                parts.append("+" + ", +".join(added))
+            if removed:
+                parts.append("-" + ", -".join(removed))
+            notes.append(f"标签 -> {' | '.join(parts)}")
+
+    if patch_payload:
+        client.request("PATCH", f"/projects/{pid}/issues/{issue_id}/", payload=patch_payload)
+
+    mod_add_q = parse_label_args(modules_to_add)
+    mod_rm_q = parse_label_args(modules_to_remove)
+    if mod_add_q or mod_rm_q:
+        all_modules = get_project_modules(client, pid)
+        added_mod_names: list[str] = []
+        for q in mod_add_q:
+            mod = resolve_module(all_modules, q)
+            client.request(
+                "POST",
+                f"/projects/{pid}/modules/{mod['id']}/module-issues/",
+                payload={"issues": [issue_id]},
+            )
+            added_mod_names.append(mod.get("name") or mod["id"])
+        if added_mod_names:
+            notes.append(f"归属模块 -> {', '.join(added_mod_names)}")
+
+        removed_mod_names: list[str] = []
+        for q in mod_rm_q:
+            mod = resolve_module(all_modules, q)
+            client.request(
+                "DELETE",
+                f"/projects/{pid}/modules/{mod['id']}/module-issues/{issue_id}/",
+            )
+            removed_mod_names.append(mod.get("name") or mod["id"])
+        if removed_mod_names:
+            notes.append(f"移出模块 -> {', '.join(removed_mod_names)}")
+
+    if remove_cycle:
+        all_cycles = get_project_cycles(client, pid)
+        current_cycles = find_issue_cycles(client, pid, issue_id, cycles=all_cycles)
+        removed_cycle_names: list[str] = []
+        for cyc in current_cycles:
+            client.request(
+                "DELETE",
+                f"/projects/{pid}/cycles/{cyc['id']}/cycle-issues/{issue_id}/",
+            )
+            removed_cycle_names.append(cyc.get("name") or cyc["id"])
+        if removed_cycle_names:
+            notes.append(f"移出周期 -> {', '.join(removed_cycle_names)}")
+        else:
+            notes.append("移出周期 -> 当前未归属任何周期")
+
+    if cycle:
+        all_cycles = get_project_cycles(client, pid)
+        chosen_cycle = resolve_cycle(all_cycles, cycle)
+        current_cycles = find_issue_cycles(client, pid, issue_id, cycles=all_cycles)
+        for old_cyc in current_cycles:
+            if old_cyc["id"] != chosen_cycle["id"]:
+                client.request(
+                    "DELETE",
+                    f"/projects/{pid}/cycles/{old_cyc['id']}/cycle-issues/{issue_id}/",
+                )
+        client.request(
+            "POST",
+            f"/projects/{pid}/cycles/{chosen_cycle['id']}/cycle-issues/",
+            payload={"issues": [issue_id]},
+        )
+        notes.append(f"关联周期 -> {chosen_cycle.get('name') or chosen_cycle['id']}")
+
+    return notes
+
+
+def cmd_intake(args: argparse.Namespace) -> int:
+    """将收集箱（Intake）中的工作项接受（升级为正式工作项）或拒绝，并可一步流转与补全元数据。"""
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    if kind != "key":
+        raise ValueError("intake 命令请传入工作项编号或浏览链接（如 RX003-129）")
+    proj_identifier, seq_str = val.rsplit("-", 1)
+    seq_num = int(seq_str)
+    project = resolve_project(client, proj_identifier)
+    pid = project["id"]
+
+    intake_res = client.request("GET", f"/projects/{pid}/intake-issues/")
+    intake_items = intake_res.get("results", intake_res) if isinstance(intake_res, dict) else intake_res
+    target_intake = None
+    for it in intake_items or []:
+        det = it.get("issue_detail") or it.get("issue") or {}
+        if isinstance(det, dict) and det.get("sequence_id") == seq_num:
+            target_intake = it
+            break
+
+    status_code = -1 if args.reject else 1
+    action_label = "拒绝" if args.reject else "接受并升级为正式工作项"
+
+    if target_intake:
+        det = target_intake.get("issue_detail") or {}
+        issue_id = det.get("id") or target_intake.get("issue") or target_intake.get("id")
+        client.request(
+            "PATCH",
+            f"/projects/{pid}/intake-issues/{issue_id}/",
+            payload={"status": status_code},
+        )
+        print(f"收集箱已处理 [{action_label}]: {val} (issue_id={issue_id})")
+    else:
+        if args.reject:
+            raise RuntimeError(f"收集箱中未找到 {val}，无法拒绝")
+        # 若已被接受为正式工作项，允许幂等继续执行后续流转与元数据更新
+        client.resolve_issue(kind, val, args.project)
+        print(f"收集箱提示: {val} 已是正式工作项，跳过升级步骤")
+
+    if args.reject:
+        return 0
+
+    issue = client.resolve_issue(kind, val, args.project)
+    if args.stage:
+        advanced, msg = advance_issue_stage(client, issue, args.stage)
+        if advanced:
+            print(f"状态已推进 [{args.stage}]: {val} ({msg}) | state_id={advanced['id']}")
+        else:
+            print(f"状态未变更 [{args.stage}]: {val} ({msg})")
+
+    notes = apply_issue_metadata_updates(
+        client,
+        issue,
+        modules_to_add=args.module,
+        assignees=args.assignee,
+        replace_assignees=args.replace_assignees,
+        cycle=args.cycle,
+        priority=args.priority,
+        add_labels=args.add_label,
+        remove_labels=args.remove_label,
+    )
+    for note in notes:
+        print(f"- {note}")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    """更新已有工作项的归属模块、负责人、周期、优先级或标签。"""
+    cfg = load_config()
+    ws, kind, val = parse_target(args.target, args.workspace or cfg["workspace"])
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+
+    issue = client.resolve_issue(kind, val, args.project)
+    notes = apply_issue_metadata_updates(
+        client,
+        issue,
+        modules_to_add=args.module,
+        modules_to_remove=args.remove_module,
+        assignees=args.assignee,
+        replace_assignees=args.replace_assignees,
+        cycle=args.cycle,
+        remove_cycle=args.remove_cycle,
+        priority=args.priority,
+        add_labels=args.add_label,
+        remove_labels=args.remove_label,
+    )
+    if notes:
+        print(f"工作项已更新: {val}")
+        for note in notes:
+            print(f"- {note}")
+    else:
+        print(f"未指定任何更新项: {val}")
+    return 0
+
+
+# =============================================================================
+# 版本周期（Cycle）规范化管理与批量分拣命令
+# =============================================================================
+
+CYCLE_THEME_BLACKLIST = (
+    "常规迭代",
+    "综合优化",
+    "日常更新",
+    "杂项",
+    "其他",
+    "修复bug",
+    "修复 bug",
+    "bug修复",
+    "迭代",
+)
+CYCLE_RECOMMENDED_FALLBACK_THEMES = ("稳定性修复", "体验优化", "热修复")
+CYCLE_NAME_RE = re.compile(
+    r"^(v\d+\.\d+\.\d+(?:\.\d+)?)\s*\(([^)]+)\)(?:\s*[·•]\s*(.+))?$",
+    re.IGNORECASE,
+)
+
+
+def normalize_cycle_version(raw: str) -> str:
+    """将版本号规范为 vX.Y.Z（支持四段热修 vX.Y.Z.H）。"""
+    val = (raw or "").strip()
+    if not val:
+        raise ValueError("版本号不能为空，示例: v0.2.54")
+    if val[0] in ("v", "V"):
+        val = val[1:]
+    if not re.match(r"^\d+\.\d+\.\d+(?:\.\d+)?$", val):
+        raise ValueError(f"版本号格式不规范: '{raw}'（应为三段式或四段热修，如 v0.2.54 或 v0.2.54.1）")
+    return f"v{val}"
+
+
+def parse_iso_date(raw: str) -> date:
+    """解析 YYYY-MM-DD / YYYY.MM.DD / ISO 时间戳为 date 对象。"""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("日期不能为空，请传入 YYYY-MM-DD（如 2026-11-25）")
+    m = re.match(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})", s)
+    if not m:
+        raise ValueError(f"无法解析日期 '{raw}'，请使用 YYYY-MM-DD 格式（如 2026-11-25）")
+    return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def format_cycle_date_range(start_raw: str | date, end_raw: str | date) -> str:
+    """按 A 规范生成紧凑起止日期区间：2026.11.25~11.28 / 2026.11.29~12.03 / 2026.12.29~2027.01.03。"""
+    s = start_raw if isinstance(start_raw, date) else parse_iso_date(start_raw)
+    e = end_raw if isinstance(end_raw, date) else parse_iso_date(end_raw)
+    if s > e:
+        raise ValueError(f"周期开始日期 ({s.isoformat()}) 不能晚于结束日期 ({e.isoformat()})")
+    if s == e:
+        return f"{s.year:04d}.{s.month:02d}.{s.day:02d}"
+    if s.year == e.year:
+        return f"{s.year:04d}.{s.month:02d}.{s.day:02d}~{e.month:02d}.{e.day:02d}"
+    return f"{s.year:04d}.{s.month:02d}.{s.day:02d}~{e.year:04d}.{e.month:02d}.{e.day:02d}"
+
+
+def format_cycle_name(
+    version: str,
+    start_raw: str | date,
+    end_raw: str | date,
+    theme: str | None = None,
+    allow_blacklist: bool = False,
+) -> str:
+    """生成规范周期名称：v0.2.54 (2026.11.25~11.28)[ · <可选主题>]。"""
+    norm_ver = normalize_cycle_version(version)
+    date_range = format_cycle_date_range(start_raw, end_raw)
+    base = f"{norm_ver} ({date_range})"
+    if theme is None:
+        return base
+    clean_theme = re.sub(r"^[·•\-\s]+|[·•\s]+$", "", theme.strip())
+    if not clean_theme:
+        return base
+    if not allow_blacklist and clean_theme.lower() in {b.lower() for b in CYCLE_THEME_BLACKLIST}:
+        raise ValueError(
+            f"周期主题 '{clean_theme}' 命中无意义词黑名单。"
+            f"零散改动请直接留白，或使用固定兜底词: {', '.join(CYCLE_RECOMMENDED_FALLBACK_THEMES)}"
+        )
+    return f"{base} · {clean_theme}"
+
+
+def parse_cycle_name(name: str) -> dict[str, str | None] | None:
+    """解析符合规范的周期名称，返回 {version, date_range, theme}；不符合规范返回 None。"""
+    m = CYCLE_NAME_RE.match((name or "").strip())
+    if not m:
+        return None
+    return {
+        "version": m.group(1),
+        "date_range": m.group(2).strip(),
+        "theme": m.group(3).strip() if m.group(3) else None,
+    }
+
+
+def extract_cycle_dates(cycle: dict[str, Any]) -> tuple[date | None, date | None]:
+    """提取 Plane 周期对象的 (start_date, end_date)。"""
+    s_raw = cycle.get("start_date")
+    e_raw = cycle.get("end_date")
+    s_dt = parse_iso_date(str(s_raw)) if s_raw else None
+    e_dt = parse_iso_date(str(e_raw)) if e_raw else None
+    return s_dt, e_dt
+
+
+def classify_cycle_status(cycle: dict[str, Any], today: date | None = None) -> str:
+    """判断周期状态：active / upcoming / completed / draft。"""
+    s_dt, e_dt = extract_cycle_dates(cycle)
+    if not s_dt or not e_dt:
+        return "draft"
+    ref = today or parse_iso_date(today_beijing())
+    if ref < s_dt:
+        return "upcoming"
+    if ref > e_dt:
+        return "completed"
+    return "active"
+
+
+def check_cycle_overlap(
+    cycles: list[dict[str, Any]],
+    start_dt: date,
+    end_dt: date,
+    exclude_cycle_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """检查目标日期区间是否与项目内已有周期重叠（Plane 禁止同项目周期日期重叠）。"""
+    conflicts: list[dict[str, Any]] = []
+    for cyc in cycles:
+        if exclude_cycle_id and cyc.get("id") == exclude_cycle_id:
+            continue
+        s_dt, e_dt = extract_cycle_dates(cyc)
+        if not s_dt or not e_dt:
+            continue
+        if start_dt <= e_dt and end_dt >= s_dt:
+            conflicts.append(cyc)
+    return conflicts
+
+
+def format_overlap_error(conflicts: list[dict[str, Any]], start_dt: date, end_dt: date) -> str:
+    """生成带调整建议的日期重叠错误提示。"""
+    lines = [f"日期区间 {start_dt.isoformat()} ~ {end_dt.isoformat()} 与以下已有周期重叠（Plane 禁止同项目周期日期重叠）："]
+    for c in conflicts:
+        cs, ce = extract_cycle_dates(c)
+        lines.append(
+            f"  - {c.get('name')} ({cs.isoformat() if cs else '?'} ~ {ce.isoformat() if ce else '?'})"
+        )
+        if cs and ce:
+            if cs < start_dt <= ce:
+                shorten_to = (start_dt - timedelta(days=1)).isoformat()
+                shift_to = (ce + timedelta(days=1)).isoformat()
+                lines.append(
+                    f"    建议 A：先将旧周期结束日期缩短至 {shorten_to}；"
+                    f"或建议 B：将新周期开始日期顺延至 {shift_to}"
+                )
+            elif start_dt <= cs <= end_dt:
+                shorten_new = (cs - timedelta(days=1)).isoformat()
+                lines.append(f"    建议：将当前周期结束日期调整为 {shorten_new}（早于后续周期）")
+    return "\n".join(lines)
+
+
+def to_plane_cycle_timestamps(start_dt: date, end_dt: date) -> tuple[str, str]:
+    """转为 Plane Cycle API 使用的起止时间戳（与 Web 端保持一致）。"""
+    return f"{start_dt.isoformat()}T00:00:01Z", f"{end_dt.isoformat()}T23:59:00Z"
+
+
+def parse_issue_keys(raw_values: list[str] | None, project_identifier: str) -> list[str]:
+    """解析逗号/空格/换行分隔的工作项编号，支持省略项目前缀（如 132,133 -> RX003-132, RX003-133）。"""
+    out: list[str] = []
+    prefix = project_identifier.upper()
+    for raw in raw_values or []:
+        for token in re.split(r"[,;，；\s]+", raw.strip()):
+            t = token.strip()
+            if not t:
+                continue
+            m_url = BROWSE_URL_RE.match(t)
+            if m_url:
+                key = m_url.group(2).upper()
+            elif re.match(r"^\d+$", t):
+                key = f"{prefix}-{t}"
+            elif KEY_RE.match(t):
+                key = t.upper()
+            else:
+                raise ValueError(f"无法识别的工作项编号: '{t}'（支持 {prefix}-132 或 132）")
+            if key not in out:
+                out.append(key)
+    return out
+
+
+def build_project_issue_index(
+    client: PlaneClient,
+    project: dict[str, Any],
+    *,
+    include_modules: bool = True,
+) -> dict[str, Any]:
+    """拉取项目完整工作项、状态、标签、周期归属与模块归属索引。"""
+    pid = project["id"]
+    identifier = (project.get("identifier") or "").upper()
+    states = get_project_states(client, pid)
+    labels = get_project_labels(client, pid)
+    cycles = get_project_cycles(client, pid)
+    modules = get_project_modules(client, pid) if include_modules else []
+    issues = fetch_all_pages(client, f"/projects/{pid}/issues/")
+
+    state_map = {s["id"]: s for s in states if s.get("id")}
+    label_map = {lb["id"]: lb.get("name") or lb["id"] for lb in labels if lb.get("id")}
+
+    # 并发反查周期 -> 工作项映射
+    issue_to_cycles: dict[str, list[dict[str, Any]]] = {}
+    cycle_to_issue_ids: dict[str, set[str]] = {}
+    non_empty_cycles = [
+        c for c in cycles if c.get("total_issues") is None or int(c.get("total_issues") or 0) > 0
+    ]
+
+    def _fetch_cyc(cyc: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        items = fetch_all_pages(client, f"/projects/{pid}/cycles/{cyc['id']}/cycle-issues/")
+        return cyc, items
+
+    if non_empty_cycles:
+        with ThreadPoolExecutor(max_workers=min(6, len(non_empty_cycles))) as pool:
+            for cyc, items in pool.map(_fetch_cyc, non_empty_cycles):
+                id_set: set[str] = set()
+                for it in items:
+                    iid = it.get("id") or it.get("issue")
+                    if iid:
+                        id_set.add(iid)
+                        issue_to_cycles.setdefault(iid, []).append(cyc)
+                cycle_to_issue_ids[cyc["id"]] = id_set
+
+    # 并发反查模块 -> 工作项映射
+    issue_to_modules: dict[str, list[dict[str, Any]]] = {}
+    if include_modules:
+        non_empty_mods = [
+            m for m in modules if m.get("total_issues") is None or int(m.get("total_issues") or 0) > 0
+        ]
+
+        def _fetch_mod(mod: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            items = fetch_all_pages(client, f"/projects/{pid}/modules/{mod['id']}/module-issues/")
+            return mod, items
+
+        if non_empty_mods:
+            with ThreadPoolExecutor(max_workers=min(6, len(non_empty_mods))) as pool:
+                for mod, items in pool.map(_fetch_mod, non_empty_mods):
+                    for it in items:
+                        iid = it.get("id") or it.get("issue")
+                        if iid:
+                            issue_to_modules.setdefault(iid, []).append(mod)
+
+    enriched: list[dict[str, Any]] = []
+    key_to_item: dict[str, dict[str, Any]] = {}
+    for iss in issues:
+        iid = iss["id"]
+        seq = iss.get("sequence_id")
+        key = f"{identifier}-{seq}" if seq is not None else iid
+        st = state_map.get(iss.get("state") or "", {})
+        cycs = issue_to_cycles.get(iid, [])
+        mods = issue_to_modules.get(iid, [])
+        item = {
+            "id": iid,
+            "key": key,
+            "sequence_id": seq,
+            "name": (iss.get("name") or "").strip(),
+            "priority": iss.get("priority") or "none",
+            "state_id": iss.get("state"),
+            "state_name": st.get("name") or "未知",
+            "state_group": (st.get("group") or "").lower(),
+            "state_sequence": float(st.get("sequence") or 0),
+            "start_date": iss.get("start_date"),
+            "target_date": iss.get("target_date"),
+            "completed_at": iss.get("completed_at"),
+            "labels": [label_map.get(lid, lid) for lid in (iss.get("labels") or [])],
+            "modules": [m.get("name") or m["id"] for m in mods],
+            "module_ids": [m["id"] for m in mods],
+            "cycles": [c.get("name") or c["id"] for c in cycs],
+            "cycle_ids": [c["id"] for c in cycs],
+        }
+        enriched.append(item)
+        key_to_item[key.upper()] = item
+
+    enriched.sort(key=lambda x: (x["state_sequence"], -(x["sequence_id"] or 0)))
+    return {
+        "project": project,
+        "states": states,
+        "labels": labels,
+        "cycles": cycles,
+        "modules": modules,
+        "items": enriched,
+        "key_map": key_to_item,
+        "cycle_to_issue_ids": cycle_to_issue_ids,
+    }
+
+
+def _match_status_filters(item: dict[str, Any], status_queries: list[str]) -> bool:
+    if not status_queries:
+        return True
+    sname = item["state_name"].strip().lower()
+    sgrp = item["state_group"].strip().lower()
+    for q in status_queries:
+        ql = q.strip().lower()
+        if ql == sname or ql == sgrp or ql in sname:
+            return True
+    return False
+
+
+def _match_module_filters(item: dict[str, Any], module_queries: list[str]) -> bool:
+    if not module_queries:
+        return True
+    item_mods = [m.strip().lower() for m in item["modules"]]
+    for q in module_queries:
+        ql = q.strip().lower()
+        if ql in ("none", "无", "未归属") and not item_mods:
+            return True
+        if any(ql == m or ql in m for m in item_mods):
+            return True
+    return False
+
+
+def cmd_cycle_list(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    cycles = get_project_cycles(client, pid)
+    today = parse_iso_date(today_beijing())
+
+    def _sort_key(c: dict[str, Any]) -> tuple[int, str]:
+        s_dt, _ = extract_cycle_dates(c)
+        return (0 if s_dt else 1, s_dt.isoformat() if s_dt else (c.get("name") or ""))
+
+    cycles_sorted = sorted(cycles, key=_sort_key)
+    status_zh = {"active": "进行中", "upcoming": "即将到来", "completed": "已结束", "draft": "未设日期"}
+    rows: list[dict[str, Any]] = []
+    for c in cycles_sorted:
+        st = classify_cycle_status(c, today)
+        s_dt, e_dt = extract_cycle_dates(c)
+        parsed = parse_cycle_name(c.get("name") or "")
+        rows.append(
+            {
+                "id": c.get("id"),
+                "name": c.get("name"),
+                "status": st,
+                "status_zh": status_zh.get(st, st),
+                "start_date": s_dt.isoformat() if s_dt else None,
+                "end_date": e_dt.isoformat() if e_dt else None,
+                "total_issues": c.get("total_issues"),
+                "completed_issues": c.get("completed_issues"),
+                "started_issues": c.get("started_issues"),
+                "unstarted_issues": c.get("unstarted_issues"),
+                "backlog_issues": c.get("backlog_issues"),
+                "is_standard_name": parsed is not None,
+                "parsed": parsed,
+                "description": (c.get("description") or "").strip(),
+            }
+        )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": {"id": pid, "identifier": project.get("identifier"), "name": project.get("name")},
+                    "today": today.isoformat(),
+                    "cycles": rows,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"=== 项目周期列表: {project.get('identifier')} · {project.get('name')} (今日 {today.isoformat()}) ===")
+    if not rows:
+        print("（当前无任何周期）")
+        return 0
+    for r in rows:
+        date_span = f"{r['start_date'] or '?'} ~ {r['end_date'] or '?'}"
+        norm_tag = "规范" if r["is_standard_name"] else "待规范命名"
+        print(
+            f"- [{r['status_zh']}] {r['name']} | {date_span} | "
+            f"完成 {r['completed_issues'] or 0}/{r['total_issues'] or 0} "
+            f"(进行中 {r['started_issues'] or 0}, 待开始 {r['unstarted_issues'] or 0}, 待规划 {r['backlog_issues'] or 0}) | {norm_tag}"
+        )
+        if r["description"]:
+            brief = r["description"].replace("\n", " ")[:90]
+            print(f"  描述: {brief}")
+    return 0
+
+
+def cmd_cycle_create(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+
+    start_dt = parse_iso_date(args.start)
+    end_dt = parse_iso_date(args.end)
+    name = format_cycle_name(
+        args.version,
+        start_dt,
+        end_dt,
+        theme=args.theme,
+        allow_blacklist=args.allow_blacklist,
+    )
+
+    existing = get_project_cycles(client, pid)
+    no_plane_dates = bool(getattr(args, "no_plane_dates", False))
+    if not no_plane_dates:
+        conflicts = check_cycle_overlap(existing, start_dt, end_dt)
+        if conflicts:
+            raise RuntimeError(
+                format_overlap_error(conflicts, start_dt, end_dt)
+                + "\n  （提示：若不想改动已有周期，可追加 --no-plane-dates 创建无日期版本周期，仅在标题保留规范日期区间）"
+            )
+
+    owner_id: str | None = None
+    owner_label = "当前用户"
+    if args.owner:
+        members = get_project_members(client, pid)
+        mb = resolve_member(members, args.owner)
+        owner_id = mb["id"]
+        owner_label = mb.get("display_name") or mb.get("email") or owner_id
+    else:
+        owner_id = get_current_user_id(client)
+        if not owner_id and existing and existing[0].get("owned_by"):
+            owner_id = existing[0]["owned_by"]
+
+    start_ts, end_ts = to_plane_cycle_timestamps(start_dt, end_dt)
+    if no_plane_dates:
+        status_zh = "未设日期(草稿周期，不与已有周期冲突)"
+    else:
+        status = classify_cycle_status({"start_date": start_ts, "end_date": end_ts})
+        status_zh = {"active": "进行中", "upcoming": "即将到来", "completed": "已结束"}.get(status, status)
+
+    preview = {
+        "project": f"{project.get('identifier')} ({project.get('name')})",
+        "name": name,
+        "start_date": None if no_plane_dates else start_dt.isoformat(),
+        "end_date": None if no_plane_dates else end_dt.isoformat(),
+        "title_date_range": f"{start_dt.isoformat()} ~ {end_dt.isoformat()}",
+        "status": status_zh,
+        "description": (args.description or "").strip(),
+        "owned_by": owner_id,
+        "owner_label": owner_label,
+        "overlap_check": "跳过（未设 Plane 日期字段，零冲突）" if no_plane_dates else "通过（无冲突）",
+    }
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps({"dry_run": True, "preview": preview}, ensure_ascii=False, indent=2))
+        else:
+            print("=== 新建版本周期预览 (--dry-run，未写入 Plane) ===")
+            print(f"项目: {preview['project']}")
+            print(f"规范周期名: {preview['name']}")
+            if no_plane_dates:
+                print(f"Plane 日期字段: 留空 [{preview['status']}]（标题区间 {preview['title_date_range']}）")
+            else:
+                print(f"起止日期: {preview['start_date']} ~ {preview['end_date']} [{preview['status']}]")
+            print(f"负责人: {preview['owner_label']} ({preview['owned_by'] or '-'})")
+            print(f"重叠校验: {preview['overlap_check']}")
+            if preview["description"]:
+                print(f"描述: {preview['description']}")
+        return 0
+
+    payload: dict[str, Any] = {
+        "name": name,
+        "description": (args.description or "").strip(),
+        "project_id": pid,
+    }
+    if not no_plane_dates:
+        payload["start_date"] = start_ts
+        payload["end_date"] = end_ts
+    if owner_id:
+        payload["owned_by"] = owner_id
+
+    created = client.request("POST", f"/projects/{pid}/cycles/", payload=payload)
+    if args.json:
+        print(json.dumps(created, ensure_ascii=False, indent=2))
+    else:
+        print(f"版本周期创建成功: {created.get('name')} (id={created.get('id')})")
+        if no_plane_dates:
+            print(f"- Plane 日期字段: 留空 [{status_zh}]")
+        else:
+            print(f"- 起止日期: {start_dt.isoformat()} ~ {end_dt.isoformat()} [{status_zh}]")
+    return 0
+
+
+def cmd_cycle_update(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    cycles = get_project_cycles(client, pid)
+    target = resolve_cycle(cycles, args.cycle)
+    cid = target["id"]
+
+    old_start, old_end = extract_cycle_dates(target)
+    old_status = classify_cycle_status(target)
+    if old_status == "completed":
+        raise RuntimeError(
+            f"周期 '{target.get('name')}' 已结束，Plane 后端会永久锁定已完成周期禁止编辑。"
+        )
+    new_start = parse_iso_date(args.start) if args.start else old_start
+    new_end = parse_iso_date(args.end) if args.end else old_end
+    if not new_start or not new_end:
+        raise ValueError("更新周期需要有效的开始与结束日期，请传入 --start 与 --end")
+    if new_start > new_end:
+        raise ValueError(f"开始日期 ({new_start.isoformat()}) 不能晚于结束日期 ({new_end.isoformat()})")
+
+    today_dt = parse_iso_date(today_beijing())
+    if new_end < today_dt and not getattr(args, "force_complete", False):
+        raise RuntimeError(
+            f"拦截高危操作：将周期结束日期改到今天 ({today_dt.isoformat()}) 之前（{new_end.isoformat()}）"
+            "会立即触发 Plane 将该周期永久锁定为只读，无法再修改名称或日期。"
+            "如确认提前归档，请显式追加 --force-complete。"
+        )
+
+    conflicts = check_cycle_overlap(cycles, new_start, new_end, exclude_cycle_id=cid)
+    if conflicts:
+        raise RuntimeError(format_overlap_error(conflicts, new_start, new_end))
+
+    old_name = target.get("name") or ""
+    parsed_old = parse_cycle_name(old_name)
+
+    if args.name:
+        new_name = args.name.strip()
+    elif args.version or args.start or args.end or args.theme is not None or args.clear_theme:
+        ver = args.version or (parsed_old["version"] if parsed_old else None)
+        if not ver:
+            raise ValueError(
+                f"原周期名 '{old_name}' 不含版本号，调整日期或主题时请同时传入 --version（如 --version v0.2.53）"
+            )
+        if args.clear_theme:
+            theme: str | None = None
+        elif args.theme is not None:
+            theme = args.theme
+        else:
+            theme = parsed_old["theme"] if parsed_old else None
+        new_name = format_cycle_name(
+            ver,
+            new_start,
+            new_end,
+            theme=theme,
+            allow_blacklist=args.allow_blacklist,
+        )
+    else:
+        new_name = old_name
+
+    start_ts, end_ts = to_plane_cycle_timestamps(new_start, new_end)
+    patch_payload: dict[str, Any] = {
+        "name": new_name,
+        "start_date": start_ts,
+        "end_date": end_ts,
+    }
+    if args.description is not None:
+        patch_payload["description"] = args.description.strip()
+
+    preview = {
+        "cycle_id": cid,
+        "old_name": old_name,
+        "new_name": new_name,
+        "old_dates": f"{old_start.isoformat() if old_start else '?'} ~ {old_end.isoformat() if old_end else '?'}",
+        "new_dates": f"{new_start.isoformat()} ~ {new_end.isoformat()}",
+        "overlap_check": "通过（无冲突）",
+        "description": patch_payload.get("description"),
+    }
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps({"dry_run": True, "preview": preview}, ensure_ascii=False, indent=2))
+        else:
+            print("=== 更新版本周期预览 (--dry-run，未写入 Plane) ===")
+            print(f"名称: {preview['old_name']} -> {preview['new_name']}")
+            print(f"日期: {preview['old_dates']} -> {preview['new_dates']}")
+            print(f"重叠校验: {preview['overlap_check']}")
+            if preview["description"] is not None:
+                print(f"描述: {preview['description']}")
+        return 0
+
+    updated = client.request("PATCH", f"/projects/{pid}/cycles/{cid}/", payload=patch_payload)
+    if args.json:
+        print(json.dumps(updated, ensure_ascii=False, indent=2))
+    else:
+        print(f"版本周期已更新: {updated.get('name')} (id={cid})")
+        print(f"- 起止日期: {new_start.isoformat()} ~ {new_end.isoformat()}")
+    return 0
+
+
+def cmd_cycle_items(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    idx = build_project_issue_index(client, project, include_modules=not args.no_modules)
+
+    target_cycle: dict[str, Any] | None = None
+    items = idx["items"]
+    if args.cycle:
+        target_cycle = resolve_cycle(idx["cycles"], args.cycle)
+        cid = target_cycle["id"]
+        items = [it for it in items if cid in it["cycle_ids"]]
+    elif args.unassigned:
+        items = [it for it in items if not it["cycle_ids"]]
+    elif not args.all:
+        # 默认若不传周期也不传 --all，优先展示当前活跃周期；无活跃周期则展示全量
+        active = [c for c in idx["cycles"] if classify_cycle_status(c) == "active"]
+        if len(active) == 1:
+            target_cycle = active[0]
+            cid = target_cycle["id"]
+            items = [it for it in items if cid in it["cycle_ids"]]
+
+    status_q = parse_label_args(args.status)
+    module_q = parse_label_args(args.module)
+    if status_q:
+        items = [it for it in items if _match_status_filters(it, status_q)]
+    if module_q:
+        items = [it for it in items if _match_module_filters(it, module_q)]
+    if args.completed_only:
+        items = [it for it in items if it["state_group"] == "completed"]
+    elif args.pending_only:
+        items = [it for it in items if it["state_group"] not in ("completed", "cancelled")]
+
+    by_state: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        by_state.setdefault(it["state_name"], []).append(it)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": {"id": project["id"], "identifier": project.get("identifier"), "name": project.get("name")},
+                    "scope": target_cycle.get("name") if target_cycle else ("未归属周期" if args.unassigned else "全项目"),
+                    "total": len(items),
+                    "counts_by_state": {k: len(v) for k, v in by_state.items()},
+                    "items": items,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    scope_label = target_cycle.get("name") if target_cycle else ("未归属周期" if args.unassigned else "全项目")
+    print(f"=== 工作项盘点: {project.get('identifier')} · {scope_label} (共 {len(items)} 项) ===")
+    if by_state:
+        summary = " | ".join(f"{k}: {len(v)}" for k, v in by_state.items())
+        print(f"状态分布: {summary}")
+    for st_name, group_items in by_state.items():
+        print(f"\n--- {st_name} ({len(group_items)}) ---")
+        for it in group_items:
+            mods = ", ".join(it["modules"]) if it["modules"] else "未归属模块"
+            cycs = ", ".join(it["cycles"]) if it["cycles"] else "无周期"
+            dates = ""
+            if it["start_date"] or it["target_date"]:
+                dates = f" | {it['start_date'] or '-'}~{it['target_date'] or '-'}"
+            cyc_part = "" if target_cycle else f" | 周期: {cycs}"
+            print(f"- {it['key']} [{it['priority']}] {it['name']} ({mods}{dates}{cyc_part})")
+    return 0
+
+
+def cmd_cycle_assign(args: argparse.Namespace) -> int:
+    mode_count = sum(bool(x) for x in (args.to, args.remove_from, args.clear))
+    if mode_count != 1:
+        raise ValueError("请在 --to <目标周期>、--remove-from <周期>、--clear（移出当前周期）中恰好指定一个动作")
+
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    identifier = (project.get("identifier") or "").upper()
+    idx = build_project_issue_index(client, project, include_modules=bool(args.module))
+
+    target_cycle = resolve_cycle(idx["cycles"], args.to) if args.to else None
+    remove_from_cycle = resolve_cycle(idx["cycles"], args.remove_from) if args.remove_from else None
+    from_cycle = resolve_cycle(idx["cycles"], args.from_cycle) if args.from_cycle else None
+
+    explicit_keys = parse_issue_keys(args.issues, identifier)
+    exclude_keys = set(parse_issue_keys(args.exclude, identifier))
+    status_q = parse_label_args(args.status)
+    module_q = parse_label_args(args.module)
+
+    if not explicit_keys and not (from_cycle or status_q or module_q or args.unassigned):
+        raise ValueError("请至少传入 --issues 编号列表，或 --from-cycle / --status / --module / --unassigned 筛选条件")
+
+    selected: list[dict[str, Any]] = []
+    if explicit_keys:
+        missing = [k for k in explicit_keys if k not in idx["key_map"]]
+        if missing:
+            raise RuntimeError(f"未在项目 {identifier} 中找到以下工作项: {', '.join(missing)}")
+        selected = [idx["key_map"][k] for k in explicit_keys]
+    else:
+        selected = list(idx["items"])
+        if from_cycle:
+            selected = [it for it in selected if from_cycle["id"] in it["cycle_ids"]]
+        if args.unassigned:
+            selected = [it for it in selected if not it["cycle_ids"]]
+        if status_q:
+            selected = [it for it in selected if _match_status_filters(it, status_q)]
+        if module_q:
+            selected = [it for it in selected if _match_module_filters(it, module_q)]
+
+    if exclude_keys:
+        selected = [it for it in selected if it["key"].upper() not in exclude_keys]
+
+    # 计算实际需要执行的变更清单（自动跳过无变化项）
+    plan: list[dict[str, Any]] = []
+    skipped = 0
+    for it in selected:
+        cur_ids = it["cycle_ids"]
+        cur_names = it["cycles"]
+        if target_cycle:
+            tid = target_cycle["id"]
+            if cur_ids == [tid]:
+                skipped += 1
+                continue
+            plan.append(
+                {
+                    "id": it["id"],
+                    "key": it["key"],
+                    "name": it["name"],
+                    "state_name": it["state_name"],
+                    "from_cycles": cur_names or ["无周期"],
+                    "remove_cycle_ids": [c for c in cur_ids if c != tid],
+                    "add_cycle_id": tid if tid not in cur_ids else None,
+                    "to_cycle": target_cycle.get("name") or tid,
+                }
+            )
+        elif remove_from_cycle:
+            rid = remove_from_cycle["id"]
+            if rid not in cur_ids:
+                skipped += 1
+                continue
+            plan.append(
+                {
+                    "id": it["id"],
+                    "key": it["key"],
+                    "name": it["name"],
+                    "state_name": it["state_name"],
+                    "from_cycles": cur_names,
+                    "remove_cycle_ids": [rid],
+                    "add_cycle_id": None,
+                    "to_cycle": "无周期",
+                }
+            )
+        else:  # --clear
+            if not cur_ids:
+                skipped += 1
+                continue
+            plan.append(
+                {
+                    "id": it["id"],
+                    "key": it["key"],
+                    "name": it["name"],
+                    "state_name": it["state_name"],
+                    "from_cycles": cur_names,
+                    "remove_cycle_ids": list(cur_ids),
+                    "add_cycle_id": None,
+                    "to_cycle": "无周期",
+                }
+            )
+
+    action_desc = (
+        f"归入周期 -> {target_cycle.get('name')}"
+        if target_cycle
+        else (f"移出周期 -> {remove_from_cycle.get('name')}" if remove_from_cycle else "清空周期归属（移至无周期池）")
+    )
+
+    if args.dry_run:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "action": action_desc,
+                        "matched_count": len(selected),
+                        "change_count": len(plan),
+                        "skipped_count": skipped,
+                        "changes": plan,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"=== 批量周期分类预览 (--dry-run，未写入 Plane) ===")
+            print(f"操作: {action_desc}")
+            print(f"命中: {len(selected)} 项 | 实际变更: {len(plan)} 项 | 已在目标状态跳过: {skipped} 项")
+            for p in plan:
+                print(
+                    f"- {p['key']} [{p['state_name']}] {p['name']} | "
+                    f"{', '.join(p['from_cycles'])} -> {p['to_cycle']}"
+                )
+        return 0
+
+    if not plan:
+        print(f"无需变更（命中 {len(selected)} 项，均已处于目标状态）。")
+        return 0
+
+    # 1. 先移出旧周期
+    removed_ops = 0
+    for p in plan:
+        for old_cid in p["remove_cycle_ids"]:
+            client.request("DELETE", f"/projects/{pid}/cycles/{old_cid}/cycle-issues/{p['id']}/")
+            removed_ops += 1
+
+    # 2. 若有目标周期，按每批 10 条安全写入（避免 Plane 单批过大时静默截断）
+    added_ids = [p["id"] for p in plan if p["add_cycle_id"]]
+    if target_cycle and added_ids:
+        tid = target_cycle["id"]
+        for i in range(0, len(added_ids), 10):
+            chunk = added_ids[i : i + 10]
+            client.request(
+                "POST",
+                f"/projects/{pid}/cycles/{tid}/cycle-issues/",
+                payload={"issues": chunk},
+            )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "action": action_desc,
+                    "changed_count": len(plan),
+                    "removed_links": removed_ops,
+                    "added_links": len(added_ids),
+                    "skipped_count": skipped,
+                    "keys": [p["key"] for p in plan],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(f"批量周期分类已完成: {action_desc}")
+        print(f"- 实际变更: {len(plan)} 项（移除旧关联 {removed_ops} 次，新增关联 {len(added_ids)} 项，跳过 {skipped} 项）")
+        print(f"- 涉及编号: {', '.join(p['key'] for p in plan)}")
+    return 0
+
+
+def cmd_cycle_transfer(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    idx = build_project_issue_index(client, project, include_modules=False)
+
+    src = resolve_cycle(idx["cycles"], args.from_cycle)
+    dst = resolve_cycle(idx["cycles"], args.to_cycle)
+    if src["id"] == dst["id"]:
+        raise ValueError("源周期与目标周期不能相同")
+
+    src_items = [it for it in idx["items"] if src["id"] in it["cycle_ids"]]
+    completed_items = [it for it in src_items if it["state_group"] == "completed"]
+    backlog_items = [it for it in src_items if it["state_group"] == "backlog"]
+    movable_items = [
+        it
+        for it in src_items
+        if it["state_group"] not in ("completed", "cancelled")
+        and (args.include_backlog or it["state_group"] != "backlog")
+    ]
+
+    if args.dry_run:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "from_cycle": src.get("name"),
+                        "to_cycle": dst.get("name"),
+                        "stay_completed_count": len(completed_items),
+                        "skipped_backlog_count": 0 if args.include_backlog else len(backlog_items),
+                        "transfer_count": len(movable_items),
+                        "items": movable_items,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print("=== 未完成项结转预览 (--dry-run，未写入 Plane) ===")
+            print(f"源周期: {src.get('name')} -> 目标周期: {dst.get('name')}")
+            print(
+                f"保留在源周期（已完成）: {len(completed_items)} 项 | "
+                f"拟结转未完成项: {len(movable_items)} 项"
+            )
+            if not args.include_backlog and backlog_items:
+                print(
+                    f"默认跳过待规划(backlog): {len(backlog_items)} 项"
+                    "（建议用 cycle assign --clear 移出周期，或追加 --include-backlog 一并结转）"
+                )
+            for it in movable_items:
+                print(f"- {it['key']} [{it['state_name']}] {it['name']}")
+        return 0
+
+    if not movable_items:
+        print(f"源周期 '{src.get('name')}' 没有需要结转的未完成项。")
+        return 0
+
+    # 执行迁移：先移出源周期，再按每批 10 条安全加入目标周期（防 Plane 批量静默截断）
+    for it in movable_items:
+        client.request("DELETE", f"/projects/{pid}/cycles/{src['id']}/cycle-issues/{it['id']}/")
+    ids = [it["id"] for it in movable_items]
+    for i in range(0, len(ids), 10):
+        client.request(
+            "POST",
+            f"/projects/{pid}/cycles/{dst['id']}/cycle-issues/",
+            payload={"issues": ids[i : i + 10]},
+        )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "from_cycle": src.get("name"),
+                    "to_cycle": dst.get("name"),
+                    "transferred_count": len(movable_items),
+                    "keys": [it["key"] for it in movable_items],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(f"未完成项结转完成: {src.get('name')} -> {dst.get('name')}")
+        print(f"- 已结转: {len(movable_items)} 项（{', '.join(it['key'] for it in movable_items)}）")
+        if not args.include_backlog and backlog_items:
+            print(f"- 未动待规划项: {len(backlog_items)} 项（如需清空周期归属请执行 cycle assign --clear）")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Plane 工作项需求拉取、传图与闭环交付 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1873,6 +3123,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_advance.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
     p_advance.set_defaults(func=cmd_advance)
 
+    p_intake = sub.add_parser(
+        "intake",
+        help="升级接受/拒绝收集箱（Intake）工作项，并可一步流转状态、归属模块与指派负责人",
+    )
+    p_intake.add_argument("target", help="工作项编号 (如 RX003-129) 或浏览链接")
+    p_intake.add_argument("--reject", action="store_true", help="拒绝该收集箱条目（默认行为为接受并升级为正式工作项）")
+    p_intake.add_argument(
+        "--stage",
+        choices=["plan", "start", "test", "done"],
+        help="升级后顺带推进状态（如 plan / start）",
+    )
+    p_intake.add_argument("--module", action="append", help="升级后归属模块名称或 UUID（支持逗号分隔或多次传入）")
+    p_intake.add_argument("--assignee", action="append", help="升级后指派负责人显示名/邮箱/UUID（支持逗号分隔或多次传入）")
+    p_intake.add_argument("--replace-assignees", action="store_true", help="替换而非追加负责人列表")
+    p_intake.add_argument("--cycle", help="升级后关联周期名称或 UUID")
+    p_intake.add_argument(
+        "--priority",
+        choices=["urgent", "high", "medium", "low", "none"],
+        help="升级后同步调整优先级",
+    )
+    p_intake.add_argument("--add-label", action="append", help="顺带添加远程已有标签")
+    p_intake.add_argument("--remove-label", action="append", help="顺带移除标签")
+    p_intake.add_argument("--workspace", help="工作区标识")
+    p_intake.add_argument("--project", help="项目 UUID（可选）")
+    p_intake.set_defaults(func=cmd_intake)
+
+    p_update = sub.add_parser("update", help="更新已有工作项的归属模块、负责人、周期、优先级或标签")
+    p_update.add_argument("target", help="工作项编号 (如 RX003-129)、浏览链接或 UUID")
+    p_update.add_argument("--module", action="append", help="归属模块名称或 UUID（支持逗号分隔或多次传入）")
+    p_update.add_argument("--remove-module", action="append", help="从指定模块移除（名称或 UUID）")
+    p_update.add_argument("--assignee", action="append", help="指派负责人显示名/邮箱/UUID（默认追加，支持逗号分隔或多次传入）")
+    p_update.add_argument("--replace-assignees", action="store_true", help="替换而非追加负责人列表")
+    p_update.add_argument("--cycle", help="关联周期名称或 UUID（若原先在旧周期会自动迁移）")
+    p_update.add_argument("--remove-cycle", action="store_true", help="移出当前所属周期（设为无周期）")
+    p_update.add_argument(
+        "--priority",
+        choices=["urgent", "high", "medium", "low", "none"],
+        help="调整优先级",
+    )
+    p_update.add_argument("--add-label", action="append", help="添加远程已有标签")
+    p_update.add_argument("--remove-label", action="append", help="移除标签")
+    p_update.add_argument("--workspace", help="工作区标识")
+    p_update.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
+    p_update.set_defaults(func=cmd_update)
+
     p_label = sub.add_parser("label", help="查看或增删指定工作项的标签")
     p_label.add_argument("target", help="工作项编号 (如 RX003-1)、浏览链接或 UUID")
     p_label.add_argument("--add", action="append", help="添加标签（名称或 UUID，支持逗号分隔或多次传入）")
@@ -1926,11 +3221,98 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_close.add_argument("--add-label", action="append", help="闭环时顺带补打标签（支持逗号分隔或多次传入）")
     p_close.add_argument("--remove-label", action="append", help="闭环时顺带移除标签（如 需评审，支持逗号分隔或多次传入）")
+    p_close.add_argument("--cycle", help="闭环时顺带补挂至指定版本周期（名称或 UUID）")
     p_close.add_argument("--check-criteria", action="store_true", help="将正文验收标准 [ ] 同步勾选为 [x]")
     p_close.add_argument("--keep-target-date", action="store_true", help="保留原有截止日期，不自动覆盖为今日完成日期")
     p_close.add_argument("--workspace", help="工作区标识")
     p_close.add_argument("--project", help="项目 UUID（仅传工作项 UUID 时需要）")
     p_close.set_defaults(func=cmd_close)
+
+    # 版本周期（Cycle）管理子命令组
+    p_cycle = sub.add_parser("cycle", help="版本周期规范化管理：列表、创建、更新、盘点、人工批量分类与发版结转")
+    c_sub = p_cycle.add_subparsers(dest="cycle_action", required=True)
+
+    p_clist = c_sub.add_parser("list", help="列出项目所有版本周期、起止日期、完成进度与命名规范检查")
+    p_clist.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_clist.add_argument("--workspace", help="工作区标识")
+    p_clist.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_clist.set_defaults(func=cmd_cycle_list)
+
+    p_ccreate = c_sub.add_parser("create", help="按规范创建版本周期（自动生成 vX.Y.Z (YYYY.MM.DD~MM.DD) 并校验日期不重叠）")
+    p_ccreate.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_ccreate.add_argument("--version", required=True, help="版本号（如 v0.2.54 或 0.2.54）")
+    p_ccreate.add_argument("--start", required=True, help="开始日期（YYYY-MM-DD，如 2026-11-25）")
+    p_ccreate.add_argument("--end", required=True, help="结束日期（YYYY-MM-DD，如 2026-11-28）")
+    p_ccreate.add_argument("--theme", help="可选核心主题（开周期建议留白；发版归档时再补）")
+    p_ccreate.add_argument("--description", help="周期描述说明")
+    p_ccreate.add_argument("--owner", help="周期负责人显示名/邮箱/UUID（默认当前 API 用户）")
+    p_ccreate.add_argument(
+        "--no-plane-dates",
+        action="store_true",
+        help="不写入 Plane 开始/结束日期字段（创建无日期版本周期，仅在标题保留规范日期区间，与已有大周期零冲突）",
+    )
+    p_ccreate.add_argument("--allow-blacklist", action="store_true", help="允许绕过主题黑名单校验")
+    p_ccreate.add_argument("--dry-run", action="store_true", help="仅校验并预览，不实际写入 Plane")
+    p_ccreate.add_argument("--workspace", help="工作区标识")
+    p_ccreate.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_ccreate.set_defaults(func=cmd_cycle_create)
+
+    p_cupdate = c_sub.add_parser("update", help="更新周期日期、重命名为规范格式或在发版收口时补全可选主题")
+    p_cupdate.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_cupdate.add_argument("cycle", help="目标周期名称（支持模糊匹配）或 UUID")
+    p_cupdate.add_argument("--version", help="更新或指定版本号（改造旧周期名时必填）")
+    p_cupdate.add_argument("--start", help="新的开始日期（YYYY-MM-DD）")
+    p_cupdate.add_argument("--end", help="新的结束日期（YYYY-MM-DD）")
+    p_cupdate.add_argument("--theme", help="补全或修改可选主题（如 稳定性修复 / 体验优化 / C端上线验收）")
+    p_cupdate.add_argument("--clear-theme", action="store_true", help="清除周期名中的可选主题后缀")
+    p_cupdate.add_argument("--name", help="直接指定完整周期名称（覆盖自动生成）")
+    p_cupdate.add_argument("--description", help="更新周期描述说明")
+    p_cupdate.add_argument("--allow-blacklist", action="store_true", help="允许绕过主题黑名单校验")
+    p_cupdate.add_argument("--force-complete", action="store_true", help="显式确认将周期结束日改到今天之前（会触发 Plane 永久只读锁定）")
+    p_cupdate.add_argument("--dry-run", action="store_true", help="仅校验并预览，不实际写入 Plane")
+    p_cupdate.add_argument("--workspace", help="工作区标识")
+    p_cupdate.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_cupdate.set_defaults(func=cmd_cycle_update)
+
+    p_citems = c_sub.add_parser("items", help="盘点全项目或指定版本周期的工作项清单（支持查看某版本已完成项或待分拣清单）")
+    p_citems.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_citems.add_argument("cycle", nargs="?", help="可选：指定周期名称或 UUID（不传且不加 --all 时默认查当前活跃周期）")
+    p_citems.add_argument("--all", action="store_true", help="盘点项目下全部工作项及其当前周期归属")
+    p_citems.add_argument("--unassigned", action="store_true", help="仅查看尚未归属任何周期的工作项")
+    p_citems.add_argument("--status", action="append", help="按状态名或组筛选（如 待规划,待开始 或 completed）")
+    p_citems.add_argument("--module", action="append", help="按模块名筛选（传 无 可筛未归属模块）")
+    p_citems.add_argument("--completed-only", action="store_true", help="仅输出已完成工作项（适合生成版本交付清单 / CHANGELOG）")
+    p_citems.add_argument("--pending-only", action="store_true", help="仅输出未完成工作项")
+    p_citems.add_argument("--no-modules", action="store_true", help="跳过反查模块以加速输出")
+    p_citems.add_argument("--workspace", help="工作区标识")
+    p_citems.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_citems.set_defaults(func=cmd_cycle_items)
+
+    p_cassign = c_sub.add_parser("assign", help="按人工指定编号或状态/模块规则，批量将工作项归入目标周期或移出周期")
+    p_cassign.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_cassign.add_argument("--to", help="目标周期名称或 UUID（自动从旧周期迁出并归入目标周期）")
+    p_cassign.add_argument("--remove-from", help="从指定周期中移出命中的工作项")
+    p_cassign.add_argument("--clear", action="store_true", help="清空命中工作项的周期归属（移至无周期/待规划池）")
+    p_cassign.add_argument("--issues", action="append", help="显式工作项编号列表（逗号或空格分隔，如 RX003-132,133,107）")
+    p_cassign.add_argument("--from-cycle", help="按来源周期筛选工作项")
+    p_cassign.add_argument("--unassigned", action="store_true", help="仅筛选当前无周期归属的工作项")
+    p_cassign.add_argument("--status", action="append", help="按状态名或状态组筛选（如 待规划,待开始）")
+    p_cassign.add_argument("--module", action="append", help="按所属模块名筛选")
+    p_cassign.add_argument("--exclude", action="append", help="排除指定工作项编号（逗号或空格分隔，如 RX003-130,131）")
+    p_cassign.add_argument("--dry-run", action="store_true", help="仅输出变更预览矩阵，不实际写入 Plane")
+    p_cassign.add_argument("--workspace", help="工作区标识")
+    p_cassign.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_cassign.set_defaults(func=cmd_cycle_assign)
+
+    p_ctransfer = c_sub.add_parser("transfer", help="发版收口时将源周期未完成工作项结转到下一版本周期（默认跳过待规划）")
+    p_ctransfer.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_ctransfer.add_argument("from_cycle", help="源周期名称或 UUID")
+    p_ctransfer.add_argument("to_cycle", help="目标下一版本周期名称或 UUID")
+    p_ctransfer.add_argument("--include-backlog", action="store_true", help="同时结转待规划(backlog)状态项（默认跳过）")
+    p_ctransfer.add_argument("--dry-run", action="store_true", help="仅预览结转清单，不实际写入 Plane")
+    p_ctransfer.add_argument("--workspace", help="工作区标识")
+    p_ctransfer.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_ctransfer.set_defaults(func=cmd_cycle_transfer)
 
     return parser
 
