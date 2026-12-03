@@ -32,6 +32,39 @@ class PlaneApiError(RuntimeError):
         self.body = body
 
 
+def _is_csrf_failure(resp: httpx.Response) -> bool:
+    """Django CSRF 校验失败时返回 HTML 错误页（非 JSON），正文包含 CSRF 字样。"""
+    content_type = resp.headers.get("content-type", "")
+    if "application/json" in content_type:
+        return False
+    return "csrf" in resp.text[:2000].lower()
+
+
+def _extract_error_reason(resp: httpx.Response) -> str:
+    """从 Plane 错误响应中提取可读原因（优先取 error / detail / error_message 字段）。"""
+    try:
+        data = resp.json()
+    except ValueError:
+        text = re.sub(r"\s+", " ", resp.text or "").strip()
+        return text[:300] or "（无响应正文）"
+
+    if isinstance(data, dict):
+        for key in ("error", "detail", "error_message", "message"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        parts: list[str] = []
+        for key, val in data.items():
+            if isinstance(val, list):
+                val = "；".join(str(v) for v in val)
+            parts.append(f"{key}: {val}")
+        if parts:
+            return "；".join(parts)[:300]
+    if isinstance(data, list) and data:
+        return "；".join(str(v) for v in data)[:300]
+    return str(data)[:300]
+
+
 class PlaneInternalClient:
     """通过账号密码维护 Plane Web 会话并调用内部 Pages API。"""
 
@@ -62,6 +95,11 @@ class PlaneInternalClient:
 
     def _fetch_csrf_token(self) -> str:
         resp = self._client.get("/auth/get-csrf-token/", headers={"User-Agent": _USER_AGENT})
+        if resp.status_code == 429:
+            raise PlaneAuthError(
+                "获取 Plane CSRF Token 被限流（HTTP 429 RATE_LIMIT_EXCEEDED）："
+                "同一 IP 的匿名请求或登录次数过多，请约 1 分钟后再试。"
+            )
         if resp.status_code != 200:
             raise PlaneAuthError(
                 f"获取 Plane CSRF Token 失败: HTTP {resp.status_code} - {resp.text[:300]}"
@@ -123,6 +161,33 @@ class PlaneInternalClient:
         if not self._authenticated:
             self.login()
 
+    def _session_is_valid(self) -> bool:
+        """用已登录会话请求 /api/users/me/，判断当前会话是否仍然有效。"""
+        try:
+            resp = self._client.get("/api/users/me/", headers=self._origin_headers())
+        except httpx.HTTPError:
+            return False
+        return resp.status_code == 200
+
+    def _should_relogin(self, resp: httpx.Response) -> bool:
+        """判断失败响应是否由会话失效引起、需要重新登录。
+
+        - 401：会话失效，需要重新登录；
+        - 403 且为 Django CSRF 校验失败页：需要刷新会话与 CSRF；
+        - 403 且 /api/users/me/ 已不可访问：会话过期（DRF 会话认证未登录时返回 403）；
+        - 其余 403：会话有效，属于业务权限拒绝，不重新登录。
+        """
+        if resp.status_code == 401:
+            return True
+        if resp.status_code != 403:
+            return False
+        if _is_csrf_failure(resp):
+            return True
+        if self._session_is_valid():
+            return False
+        self._authenticated = False
+        return True
+
     def _request(
         self,
         method: str,
@@ -150,8 +215,9 @@ class PlaneInternalClient:
             headers=headers,
         )
 
-        # 会话过期或 CSRF 失效时自动重新登录并重试一次
-        if resp.status_code in (401, 403) and not _retried:
+        # 仅在会话失效（401，或 403 但会话已不可用 / CSRF 校验失败）时重新登录并重试一次。
+        # 普通的权限拒绝（403）直接返回原因，避免反复登录触发 Plane 匿名接口限流（429）。
+        if not _retried and self._should_relogin(resp):
             self.login(force=True)
             return self._request(
                 method,
@@ -163,8 +229,15 @@ class PlaneInternalClient:
             )
 
         if resp.status_code >= 400:
+            reason = _extract_error_reason(resp)
+            if resp.status_code == 403:
+                prefix = "Plane 拒绝了该操作（HTTP 403，当前账号无权限）"
+            elif resp.status_code == 429:
+                prefix = "Plane 请求过于频繁被限流（HTTP 429），请稍后再试"
+            else:
+                prefix = f"Plane 接口调用失败（HTTP {resp.status_code}）"
             raise PlaneApiError(
-                f"Plane 接口调用失败: {method.upper()} {path} -> HTTP {resp.status_code}: {resp.text[:500]}",
+                f"{prefix}：{reason}（{method.upper()} {path}）",
                 status_code=resp.status_code,
                 body=resp.text,
             )

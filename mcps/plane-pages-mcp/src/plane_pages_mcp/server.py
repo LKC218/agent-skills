@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import atexit
-from typing import Any
+import functools
+from typing import Any, Callable, TypeVar
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from plane_pages_mcp import __version__
-from plane_pages_mcp.client import PlaneInternalClient
+from plane_pages_mcp.client import PlaneApiError, PlaneAuthError, PlaneInternalClient
 from plane_pages_mcp.config import load_config
 from plane_pages_mcp.markdown_utils import html_to_plain_preview, resolve_page_html
 
@@ -23,6 +25,35 @@ mcp = MCPServer(
         "Plane 社区版不支持直接 PATCH 覆盖正文，更新正文请使用 replace_page_content。"
     ),
 )
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+# 可预期的业务失败：把原因作为 ToolError 返回给调用方，而不是被 MCP 框架隐藏成
+# “Error executing tool xxx”。
+_EXPECTED_ERRORS = (PlaneApiError, PlaneAuthError, ValueError, FileNotFoundError)
+
+
+def _surface_errors(fn: _F) -> _F:
+    """把 Plane 接口错误、登录错误与参数错误转换为 ToolError，保留中文原因。"""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except _EXPECTED_ERRORS as exc:
+            raise ToolError(str(exc)) from exc
+
+    return wrapper  # type: ignore[return-value]
+
+
+def tool(fn: _F) -> _F:
+    """注册 MCP 工具，并让可预期的失败原因对调用方可见。"""
+    mcp.tool()(_surface_errors(fn))
+    return fn
+
 
 _client_instance: PlaneInternalClient | None = None
 
@@ -51,7 +82,7 @@ def _summarize_page(client: PlaneInternalClient, project_id: str, page: dict[str
     }
 
 
-@mcp.tool()
+@tool
 def check_connection() -> dict[str, Any]:
     """检查 Plane 登录状态、当前账号与工作区项目列表连通性。"""
     client = _get_client()
@@ -73,7 +104,7 @@ def check_connection() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@tool
 def list_projects() -> list[dict[str, Any]]:
     """列出当前工作区的所有 Plane 项目（返回 id、identifier、name）。"""
     client = _get_client()
@@ -89,7 +120,7 @@ def list_projects() -> list[dict[str, Any]]:
     ]
 
 
-@mcp.tool()
+@tool
 def list_pages(
     project: str,
     include_archived: bool = False,
@@ -127,7 +158,7 @@ def list_pages(
     }
 
 
-@mcp.tool()
+@tool
 def get_page(project: str, page_id: str) -> dict[str, Any]:
     """读取指定页面的完整信息与正文。
 
@@ -154,7 +185,7 @@ def get_page(project: str, page_id: str) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@tool
 def create_page(
     project: str,
     name: str,
@@ -214,7 +245,7 @@ def create_page(
     }
 
 
-@mcp.tool()
+@tool
 def update_page_meta(
     project: str,
     page_id: str,
@@ -246,7 +277,7 @@ def update_page_meta(
     return _summarize_page(client, project_id, updated)
 
 
-@mcp.tool()
+@tool
 def replace_page_content(
     project: str,
     page_id: str,
@@ -330,7 +361,7 @@ def replace_page_content(
     }
 
 
-@mcp.tool()
+@tool
 def archive_page(project: str, page_id: str, archive: bool = True) -> dict[str, Any]:
     """归档或恢复指定页面。
 
@@ -343,7 +374,7 @@ def archive_page(project: str, page_id: str, archive: bool = True) -> dict[str, 
     return client.archive_page(project, page_id, archive=archive)
 
 
-@mcp.tool()
+@tool
 def delete_page(project: str, page_id: str, auto_archive: bool = False) -> dict[str, Any]:
     """永久删除指定页面（Plane 要求页面必须先归档）。
 
@@ -356,7 +387,7 @@ def delete_page(project: str, page_id: str, auto_archive: bool = False) -> dict[
     return client.delete_page(project, page_id, auto_archive=auto_archive)
 
 
-@mcp.tool()
+@tool
 def set_page_lock(project: str, page_id: str, locked: bool = True) -> dict[str, Any]:
     """锁定或解锁指定页面。
 
@@ -369,7 +400,7 @@ def set_page_lock(project: str, page_id: str, locked: bool = True) -> dict[str, 
     return client.set_page_lock(project, page_id, locked=locked)
 
 
-@mcp.tool()
+@tool
 def get_guest_allowed_states(project: str) -> dict[str, Any]:
     """查询指定项目的“外协可操作状态”配置与当前生效的状态白名单。
 
@@ -380,7 +411,7 @@ def get_guest_allowed_states(project: str) -> dict[str, Any]:
     return client.get_guest_allowed_states(project)
 
 
-@mcp.tool()
+@tool
 def set_guest_allowed_states(
     project: str,
     states: list[str] | None = None,
