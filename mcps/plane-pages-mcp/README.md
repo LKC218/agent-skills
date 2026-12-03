@@ -143,6 +143,22 @@ MCP 配置指向本地目录：
 
 ---
 
+### 外网使用说明（GitHub 公开镜像）
+
+外网无法访问内网 Git 仓库，可改用 GitHub 公开镜像安装（无需 GitHub 账号）：<https://github.com/Hooooyu/plane-custom-mcp>
+
+```bash
+claude mcp add -s user plane-pages -- uvx --from "git+https://github.com/Hooooyu/plane-custom-mcp.git" plane-pages-mcp
+```
+
+其他客户端把上文配置中 `--from` 后面的地址换成 `git+https://github.com/Hooooyu/plane-custom-mcp.git` 即可，更新时同样加 `--refresh`。
+
+- `base_url` 要填 Plane 的**公网域名**（如 `https://plane.example.com`），不能填内网地址。
+- 公网域名必须已加入 Plane 服务端的 `CSRF_TRUSTED_ORIGINS` / `CORS_ALLOWED_ORIGINS`，否则登录或写操作会被 CSRF 校验拦截。
+- GitHub 镜像由内网仓库单向同步（内网地址已脱敏），只读；问题与修改请提交到内网仓库。
+
+---
+
 ## 安全注意事项
 
 1. **严禁将包含真实 `email` / `password` 的 `config.json` 提交到 Git 仓库**；每位同事在自己本机 `~/.config/plane-pages-mcp/config.json` 维护自己的账号，这样在 Plane 中创建页面时「创建人」会自动记录为对应同事本人。
@@ -163,4 +179,13 @@ MCP 配置指向本地目录：
 ```powershell
 cd mcps/plane-pages-mcp
 uv run --with pytest pytest
+```
+
+### 同步到 GitHub 公开镜像
+
+修改提交到内网仓库后，在仓库根目录执行（导出 HEAD 内容并自动脱敏内网地址，发现残留会中止）：
+
+```powershell
+python scripts/sync_plane_pages_mcp_github.py          # 预览待同步的变更
+python scripts/sync_plane_pages_mcp_github.py --push   # 提交并推送到 GitHub
 ```
