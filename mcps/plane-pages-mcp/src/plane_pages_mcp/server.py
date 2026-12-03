@@ -369,6 +369,34 @@ def set_page_lock(project: str, page_id: str, locked: bool = True) -> dict[str, 
     return client.set_page_lock(project, page_id, locked=locked)
 
 
+@mcp.tool()
+def get_guest_allowed_states(project: str) -> dict[str, Any]:
+    """查询指定项目的“外协可操作状态”配置与当前生效的状态白名单。
+
+    Args:
+        project: 项目 UUID、项目标识（如 RX003）或项目名称。
+    """
+    client = _get_client()
+    return client.get_guest_allowed_states(project)
+
+
+@mcp.tool()
+def set_guest_allowed_states(
+    project: str,
+    states: list[str] | None = None,
+    reset_to_default: bool = False,
+) -> dict[str, Any]:
+    """配置或重置指定项目的“外协可操作状态”白名单（仅项目管理员可用）。
+
+    Args:
+        project: 项目 UUID、项目标识（如 RX003）或项目名称。
+        states: 允许外协在【外协】工作项上流转的状态名称列表（如 ["待测试", "测试中", "不通过", "已完成"]）或状态 UUID 列表。
+        reset_to_default: 为 True 时清空自定义配置并恢复默认白名单（待测试/测试中/不通过/已完成）。
+    """
+    client = _get_client()
+    return client.set_guest_allowed_states(project, states=states, reset_to_default=reset_to_default)
+
+
 def main() -> None:
     mcp.run(transport="stdio")
 

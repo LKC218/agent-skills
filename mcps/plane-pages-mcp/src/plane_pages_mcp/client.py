@@ -373,3 +373,108 @@ class PlaneInternalClient:
             "is_locked": locked,
             "url": self.page_url(project_id, page_id),
         }
+
+    def _project_detail_path(self, project_id: str) -> str:
+        return f"/api/workspaces/{self.config.workspace_slug}/projects/{project_id}/"
+
+    def get_project_detail(self, project: str) -> dict[str, Any]:
+        proj = self.resolve_project(project)
+        project_id = str(proj["id"])
+        data = self._request("GET", self._project_detail_path(project_id))
+        return data if isinstance(data, dict) else proj
+
+    def list_project_states(self, project: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        proj = self.resolve_project(project)
+        project_id = str(proj["id"])
+        data = self._request("GET", f"{self._project_detail_path(project_id)}states/")
+        states: list[dict[str, Any]] = []
+        if isinstance(data, list):
+            states = [s for s in data if isinstance(s, dict)]
+        elif isinstance(data, dict):
+            if isinstance(data.get("results"), list):
+                states = [s for s in data["results"] if isinstance(s, dict)]
+            else:
+                for val in data.values():
+                    if isinstance(val, list):
+                        states.extend(s for s in val if isinstance(s, dict))
+        states.sort(key=lambda item: float(item.get("sequence", 0) or 0))
+        return proj, states
+
+    def _format_guest_allowed_states(
+        self, proj: dict[str, Any], states: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        configured_ids = [str(sid) for sid in (proj.get("guest_allowed_state_ids") or [])]
+        effective_ids = [str(sid) for sid in (proj.get("effective_guest_allowed_state_ids") or [])]
+        effective_set = set(effective_ids)
+        all_states = [
+            {
+                "id": str(s.get("id", "")),
+                "name": str(s.get("name", "")),
+                "group": str(s.get("group", "")),
+                "color": str(s.get("color", "")),
+                "allowed_for_guest": str(s.get("id", "")) in effective_set,
+            }
+            for s in states
+        ]
+        effective_states = [s for s in all_states if s["allowed_for_guest"]]
+        return {
+            "project": {
+                "id": str(proj.get("id", "")),
+                "identifier": str(proj.get("identifier", "")),
+                "name": str(proj.get("name", "")),
+            },
+            "is_custom": bool(configured_ids),
+            "guest_allowed_state_ids": configured_ids,
+            "effective_guest_allowed_state_ids": effective_ids,
+            "effective_states": effective_states,
+            "all_states": all_states,
+        }
+
+    def get_guest_allowed_states(self, project: str) -> dict[str, Any]:
+        detail = self.get_project_detail(project)
+        _, states = self.list_project_states(str(detail.get("id") or project))
+        return self._format_guest_allowed_states(detail, states)
+
+    def set_guest_allowed_states(
+        self,
+        project: str,
+        *,
+        states: list[str] | None = None,
+        reset_to_default: bool = False,
+    ) -> dict[str, Any]:
+        proj, project_states = self.list_project_states(project)
+        project_id = str(proj["id"])
+
+        if reset_to_default or states == []:
+            target_ids: list[str] = []
+        else:
+            if not states:
+                raise ValueError("请提供要允许的状态名称或 ID 列表（states），或传 reset_to_default=True 恢复默认。")
+            by_id = {str(s.get("id", "")).lower(): str(s.get("id", "")) for s in project_states}
+            by_name = {str(s.get("name", "")).strip().lower(): str(s.get("id", "")) for s in project_states}
+            target_ids = []
+            seen: set[str] = set()
+            unknown: list[str] = []
+            for raw in states:
+                token = str(raw).strip()
+                if not token:
+                    continue
+                resolved = by_id.get(token.lower()) or by_name.get(token.lower())
+                if not resolved:
+                    unknown.append(token)
+                    continue
+                if resolved not in seen:
+                    seen.add(resolved)
+                    target_ids.append(resolved)
+            if unknown:
+                available = ", ".join(f"{s.get('name')} ({s.get('id')})" for s in project_states)
+                raise ValueError(f"未找到匹配的项目状态: {', '.join(unknown)}。当前项目可用状态: {available}")
+
+        updated = self._request(
+            "PATCH",
+            self._project_detail_path(project_id),
+            json_body={"guest_allowed_state_ids": target_ids},
+        )
+        self._project_cache = None
+        detail = updated if isinstance(updated, dict) else self.get_project_detail(project_id)
+        return self._format_guest_allowed_states(detail, project_states)

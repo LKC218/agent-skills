@@ -29,6 +29,8 @@
 | `archive_page` | 归档或恢复归档页面 |
 | `delete_page` | 永久删除页面（需先归档，或传 `auto_archive=true`） |
 | `set_page_lock` | 锁定或解锁页面 |
+| `get_guest_allowed_states` | 查询项目的“外协可操作状态”配置与当前生效状态白名单 |
+| `set_guest_allowed_states` | 配置或恢复默认项目的“外协可操作状态”白名单（支持状态名或 UUID，仅管理员） |
 
 ---
 
