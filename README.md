@@ -90,6 +90,7 @@ _（暂无）_
 | --- | --- | --- |
 | `plane-work-item-exec` | [skills/workflow/plane-work-item-exec](skills/workflow/plane-work-item-exec/SKILL.md) | 按编号或链接读取需求与附件，经审核实施并回写 Plane，支持收集箱升级以及工作项归属和版本周期维护 |
 | `plane-work-item-create` | [skills/workflow/plane-work-item-create](skills/workflow/plane-work-item-create/SKILL.md) | 将口述需求、缺陷反馈或截图整理成工作项，读取远程元数据，经人工预览确认后建单并按排期归入周期 |
+| `plane-work-item-closeout` | [skills/workflow/plane-work-item-closeout](skills/workflow/plane-work-item-closeout/SKILL.md) | 跨项目通用 Plane 工作项提测与验收闭环，自动抓取实机截图并目视自检，零仓库污染清理后一键附图评论与状态流转 |
 | `plane-cycle-release` | [skills/workflow/plane-cycle-release](skills/workflow/plane-cycle-release/SKILL.md) | 规范化管理 Plane 版本周期，支持批量分拣、已完成项盘点和发版结转，写入前预览确认 |
 
 ### `release/` — 构建与发布流水线
