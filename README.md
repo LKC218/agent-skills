@@ -95,7 +95,9 @@ _（暂无）_
 
 ### `release/` — 构建与发布流水线
 
-_（暂无）_
+| 技能名称 | 路径 | 简介 |
+| --- | --- | --- |
+| `launcher-release-publish` | [skills/release/launcher-release-publish](skills/release/launcher-release-publish/SKILL.md) | 智匠云 Launcher 双通道打包加签上传激活全自动流水线（含四段测试号、Fail-Fast 预检、线上四重验收与 Plane 联动闭环） |
 
 ### `general/` — 通用工具
 
