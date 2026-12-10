@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import html
 import json
 import mimetypes
@@ -1748,6 +1749,540 @@ def cmd_meta(args: argparse.Namespace) -> int:
     return 0
 
 
+INTAKE_STATUS_LABELS: dict[int, tuple[str, bool]] = {
+    -2: ("收集箱(待处理)", False),
+    -1: ("收集箱(已拒绝)", True),
+    0: ("收集箱(已延后)", False),
+    1: ("收集箱(已接受)", False),
+    2: ("收集箱(已标重复)", True),
+}
+
+
+STOP_SEARCH_BIGRAMS = {
+    "支持",
+    "功能",
+    "页面",
+    "界面",
+    "问题",
+    "优化",
+    "修复",
+    "新增",
+    "实现",
+    "处理",
+    "系统",
+    "用户",
+    "没有",
+    "无法",
+    "不能",
+    "点击",
+    "按钮",
+    "显示",
+    "进行",
+    "需要",
+    "可以",
+    "一个",
+    "相关",
+    "调整",
+    "改进",
+}
+
+
+def _text_bigrams(text: str) -> set[str]:
+    """提取中英文混排文本的 2-gram 与英文单词集合，用于语义近似匹配。"""
+    cleaned = _strip_title_tag(text).lower()
+    grams: set[str] = set()
+    for seg in re.findall(r"[\u4e00-\u9fff]+|[a-z0-9_.-]+", cleaned):
+        if re.match(r"^[a-z0-9_.-]+$", seg):
+            if len(seg) >= 2:
+                grams.add(seg)
+        elif len(seg) >= 2:
+            for idx in range(len(seg) - 1):
+                grams.add(seg[idx : idx + 2])
+    return grams
+
+
+def _extract_search_tokens(raw_queries: list[str] | None) -> tuple[list[str], list[str], set[str]]:
+    """将多组查询词拆分为 (完整短语列表, 子词列表, 2-gram 集合)。"""
+    phrases: list[str] = []
+    terms: list[str] = []
+    bigrams: set[str] = set()
+    for raw in raw_queries or []:
+        for segment in re.split(r"[,;，；|\n]+", raw):
+            cleaned = _strip_title_tag(segment).strip().lower()
+            if not cleaned:
+                continue
+            if cleaned not in phrases:
+                phrases.append(cleaned)
+            bigrams.update(_text_bigrams(cleaned))
+            split_tokens = [
+                tok.strip()
+                for tok in re.split(r"[\s/、]+", cleaned)
+                if tok.strip()
+            ]
+            long_tokens = [tok for tok in split_tokens if len(tok) >= 2]
+            chosen = long_tokens or split_tokens
+            for tok in chosen:
+                if tok not in terms:
+                    terms.append(tok)
+    return phrases, terms, bigrams
+
+
+def _summarize_description(raw_html: str | None, max_len: int = 120) -> str:
+    """提取正文可读摘要（跳过顶部周期流转块与标题符号，压缩空白）。"""
+    plain = html_to_text(raw_html)
+    if not plain:
+        return ""
+    lines: list[str] = []
+    for raw_line in plain.splitlines():
+        line = re.sub(r"^#{1,4}\s*", "", raw_line).strip()
+        if not line or line.startswith(("周期流转：", "完成版本：", "[内嵌图片:")):
+            continue
+        lines.append(line)
+    summary = re.sub(r"\s+", " ", " · ".join(lines)).strip()
+    if len(summary) > max_len:
+        summary = summary[: max_len - 1].rstrip() + "…"
+    return summary
+
+
+def _score_search_candidate(
+    *,
+    clean_title: str,
+    plain_desc: str,
+    labels: list[str],
+    phrases: list[str],
+    terms: list[str],
+    query_bigrams: set[str],
+    same_module: bool,
+) -> tuple[float, list[str]]:
+    """计算工作项与查询词的综合匹配分数与命中原因。"""
+    title_lower = clean_title.lower()
+    desc_lower = plain_desc.lower()
+    labels_lower = [lb.lower() for lb in labels]
+    score = 0.0
+    reasons: list[str] = []
+    matched_tokens: set[str] = set()
+
+    for phrase in phrases:
+        if phrase in title_lower:
+            score += 12.0
+            matched_tokens.add(phrase)
+            reasons.append(f"标题命中「{phrase}」")
+        elif phrase in desc_lower:
+            score += 5.0
+            matched_tokens.add(phrase)
+            reasons.append(f"正文命中「{phrase}」")
+
+    for term in terms:
+        if term in matched_tokens:
+            continue
+        if term in title_lower:
+            score += 5.0
+            matched_tokens.add(term)
+            reasons.append(f"标题含「{term}」")
+        elif term in desc_lower:
+            score += 2.0
+            matched_tokens.add(term)
+            reasons.append(f"正文含「{term}」")
+        elif any(term in lb for lb in labels_lower):
+            score += 2.5
+            matched_tokens.add(term)
+            reasons.append(f"标签含「{term}」")
+
+    if query_bigrams:
+        title_bigrams = _text_bigrams(clean_title)
+        desc_bigrams = _text_bigrams(plain_desc)
+        unit_candidates = list(dict.fromkeys([*(phrases or []), *[t for t in terms if len(t) >= 3]]))
+        if not unit_candidates:
+            unit_candidates = [""]
+
+        best_title_score = 0.0
+        best_title_meaningful: list[str] = []
+        best_title_cov = 0.0
+        best_desc_score = 0.0
+        best_desc_meaningful: list[str] = []
+
+        for unit in unit_candidates:
+            p_grams = _text_bigrams(unit) if unit else query_bigrams
+            if not p_grams:
+                continue
+
+            t_overlap = p_grams & title_bigrams
+            t_meaningful = sorted(g for g in t_overlap if g not in STOP_SEARCH_BIGRAMS)
+            min_hits = 1 if len(p_grams) <= 3 else 2
+            if len(t_meaningful) >= min_hits:
+                cov = len(t_overlap) / len(p_grams)
+                jac = len(t_overlap) / len(p_grams | title_bigrams)
+                bg_score = cov * 8.0 + jac * 6.0
+                if bg_score > best_title_score:
+                    best_title_score = bg_score
+                    best_title_meaningful = t_meaningful
+                    best_title_cov = cov
+
+            d_overlap = p_grams & desc_bigrams
+            d_meaningful = sorted(g for g in d_overlap if g not in STOP_SEARCH_BIGRAMS)
+            if (len(p_grams) <= 3 and len(d_meaningful) >= 1 and (len(d_overlap) / len(p_grams)) >= 0.33) or len(d_meaningful) >= 2:
+                d_cov = len(d_overlap) / len(p_grams)
+                d_jac = len(d_overlap) / len(p_grams | desc_bigrams)
+                d_score = d_cov * 4.5 + d_jac * 3.0
+                if d_score > best_desc_score:
+                    best_desc_score = d_score
+                    best_desc_meaningful = d_meaningful
+
+        if best_title_score > 0:
+            score += best_title_score
+            if not reasons and (best_title_cov >= 0.25 or best_title_meaningful):
+                hint = f"({'/'.join(best_title_meaningful[:2])})" if best_title_meaningful else ""
+                reasons.append(f"标题语义相近{hint}")
+        elif best_desc_score > 0:
+            score += best_desc_score
+            if not reasons and best_desc_meaningful:
+                hint = f"({'/'.join(best_desc_meaningful[:2])})"
+                reasons.append(f"正文语义相近{hint}")
+
+    if phrases:
+        best_ratio = max(
+            difflib.SequenceMatcher(None, phrase, title_lower).ratio()
+            for phrase in phrases
+        )
+        if best_ratio >= 0.45:
+            score += best_ratio * 6.0
+            if not reasons:
+                reasons.append("标题高度相似")
+        elif score >= 2.0:
+            score += best_ratio * 3.0
+
+    if score < 2.0:
+        return 0.0, []
+
+    if same_module:
+        score += 2.5
+        reasons.append("同模块")
+
+    dedup_reasons = list(dict.fromkeys(reasons))[:4]
+    return round(score, 2), dedup_reasons
+
+
+def _collect_issue_relations(
+    client: PlaneClient,
+    project_id: str,
+    modules: list[dict[str, Any]],
+    cycles: list[dict[str, Any]],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """并发反查工作项的模块归属与周期归属。"""
+    issue_to_modules: dict[str, list[dict[str, Any]]] = {}
+    issue_to_cycles: dict[str, list[dict[str, Any]]] = {}
+
+    tasks: list[tuple[str, dict[str, Any]]] = []
+    for mod in modules:
+        if mod.get("id") and (mod.get("total_issues") is None or int(mod.get("total_issues") or 0) > 0):
+            tasks.append(("module", mod))
+    for cyc in cycles:
+        if cyc.get("id") and (cyc.get("total_issues") is None or int(cyc.get("total_issues") or 0) > 0):
+            tasks.append(("cycle", cyc))
+
+    def _fetch_rel(kind: str, obj: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        oid = obj["id"]
+        path = (
+            f"/projects/{project_id}/modules/{oid}/module-issues/"
+            if kind == "module"
+            else f"/projects/{project_id}/cycles/{oid}/cycle-issues/"
+        )
+        try:
+            items = fetch_all_pages(client, path)
+        except Exception:
+            items = []
+        return kind, obj, items
+
+    if tasks:
+        with ThreadPoolExecutor(max_workers=min(6, len(tasks))) as pool:
+            for kind, obj, items in pool.map(lambda t: _fetch_rel(t[0], t[1]), tasks):
+                target_map = issue_to_modules if kind == "module" else issue_to_cycles
+                for it in items:
+                    iid = it.get("id") or it.get("issue")
+                    if iid:
+                        target_map.setdefault(iid, []).append(obj)
+    return issue_to_modules, issue_to_cycles
+
+
+def search_project_work_items(
+    client: PlaneClient,
+    project: dict[str, Any],
+    *,
+    queries: list[str] | None = None,
+    module_queries: list[str] | None = None,
+    include_intake: bool = True,
+    include_closed: bool = True,
+    include_modules: bool = True,
+    include_cycles: bool = True,
+    limit: int = 15,
+    same_module_limit: int = 25,
+    base_url: str = "",
+    workspace: str = "",
+    preloaded_states: list[dict[str, Any]] | None = None,
+    preloaded_labels: list[dict[str, Any]] | None = None,
+    preloaded_modules: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """检索项目内重复或功能相近的工作项（覆盖正式看板与收集箱，支持同模块存量兜底）。"""
+    limit = max(1, int(limit))
+    same_module_limit = max(0, int(same_module_limit))
+    pid = project["id"]
+    identifier = (project.get("identifier") or pid).upper()
+    states = preloaded_states if preloaded_states is not None else get_project_states(client, pid)
+    labels = preloaded_labels if preloaded_labels is not None else get_project_labels(client, pid)
+    all_modules = (
+        preloaded_modules
+        if preloaded_modules is not None
+        else (get_project_modules(client, pid) if (include_modules or module_queries) else [])
+    )
+    all_cycles = get_project_cycles(client, pid) if include_cycles else []
+
+    target_modules: list[dict[str, Any]] = []
+    for mq in module_queries or []:
+        mod = resolve_module(all_modules, mq)
+        if all(x["id"] != mod["id"] for x in target_modules):
+            target_modules.append(mod)
+    target_module_ids = {m["id"] for m in target_modules}
+
+    modules_to_scan = all_modules if include_modules else target_modules
+    issue_to_modules, issue_to_cycles = _collect_issue_relations(
+        client, pid, modules_to_scan, all_cycles
+    )
+
+    state_map = {s["id"]: s for s in states if s.get("id")}
+    label_map = {lb["id"]: lb.get("name") or lb["id"] for lb in labels if lb.get("id")}
+
+    formal_issues = fetch_all_pages(client, f"/projects/{pid}/issues/")
+    formal_ids = {iss["id"] for iss in formal_issues if iss.get("id")}
+
+    intake_records: list[dict[str, Any]] = []
+    intake_warning: str | None = None
+    if include_intake:
+        try:
+            raw_intake = fetch_all_pages(client, f"/projects/{pid}/intake-issues/")
+            for entry in raw_intake:
+                det = entry.get("issue_detail") or entry.get("issue") or {}
+                if not isinstance(det, dict):
+                    continue
+                iid = det.get("id")
+                if not iid or iid in formal_ids:
+                    continue
+                raw_status = entry.get("status")
+                intake_code = int(raw_status) if raw_status is not None else -2
+                status_label, is_intake_closed = INTAKE_STATUS_LABELS.get(
+                    intake_code, (f"收集箱({intake_code})", False)
+                )
+                intake_records.append(
+                    {
+                        "issue": det,
+                        "source": "intake",
+                        "state_name": status_label,
+                        "state_group": "intake",
+                        "is_closed": is_intake_closed,
+                    }
+                )
+        except Exception as exc:
+            intake_warning = str(exc)
+
+    combined_raw: list[dict[str, Any]] = []
+    for iss in formal_issues:
+        st = state_map.get(iss.get("state") or "", {})
+        st_grp = (st.get("group") or "").lower()
+        combined_raw.append(
+            {
+                "issue": iss,
+                "source": "issue",
+                "state_name": st.get("name") or "未知",
+                "state_group": st_grp,
+                "is_closed": st_grp in ("completed", "cancelled"),
+            }
+        )
+    combined_raw.extend(intake_records)
+
+    phrases, terms, query_bigrams = _extract_search_tokens(queries)
+    has_query = bool(phrases or terms or query_bigrams)
+    if not has_query and not target_module_ids:
+        raise ValueError("请至少传入 --query 搜索词或 --module 模块名")
+
+    open_matches: list[dict[str, Any]] = []
+    closed_matches: list[dict[str, Any]] = []
+    same_module_pool: list[dict[str, Any]] = []
+    hidden_closed_matches = 0
+
+    for entry in combined_raw:
+        iss = entry["issue"]
+        iid = iss["id"]
+        seq = iss.get("sequence_id")
+        key = f"{identifier}-{seq}" if seq is not None else iid
+        title = (iss.get("name") or "").strip()
+        clean_title = _strip_title_tag(title)
+        plain_desc = html_to_text(iss.get("description_html"))
+        summary = _summarize_description(iss.get("description_html"))
+        iss_labels = [label_map.get(lid, lid) for lid in (iss.get("labels") or [])]
+        mods = issue_to_modules.get(iid, [])
+        cycs = issue_to_cycles.get(iid, [])
+        mod_ids = {m["id"] for m in mods if m.get("id")}
+        same_module = bool(target_module_ids and (target_module_ids & mod_ids))
+
+        if has_query:
+            score, reasons = _score_search_candidate(
+                clean_title=clean_title,
+                plain_desc=plain_desc,
+                labels=iss_labels,
+                phrases=phrases,
+                terms=terms,
+                query_bigrams=query_bigrams,
+                same_module=same_module,
+            )
+        else:
+            score = 1.0 if same_module else 0.0
+            reasons = ["同模块筛选"] if same_module else []
+
+        item_dict = {
+            "id": iid,
+            "key": key,
+            "sequence_id": seq or 0,
+            "source": entry["source"],
+            "title": title,
+            "state_name": entry["state_name"],
+            "state_group": entry["state_group"],
+            "is_closed": entry["is_closed"],
+            "priority": iss.get("priority") or "none",
+            "labels": iss_labels,
+            "modules": [m.get("name") or m["id"] for m in mods],
+            "cycles": [c.get("name") or c["id"] for c in cycs],
+            "summary": summary,
+            "browse_url": f"{base_url.rstrip('/')}/{workspace}/browse/{key}/" if base_url and workspace else "",
+            "score": score,
+            "reasons": reasons,
+            "same_module": same_module,
+        }
+
+        if score > 0:
+            if entry["is_closed"]:
+                if include_closed:
+                    closed_matches.append(item_dict)
+                else:
+                    hidden_closed_matches += 1
+            else:
+                open_matches.append(item_dict)
+        elif same_module and not entry["is_closed"]:
+            same_module_pool.append(item_dict)
+
+    open_matches.sort(key=lambda x: (-x["score"], -x["sequence_id"]))
+    closed_matches.sort(key=lambda x: (-x["score"], -x["sequence_id"]))
+    same_module_pool.sort(key=lambda x: -x["sequence_id"])
+
+    if has_query:
+        selected_open = open_matches[:limit]
+        shown_ids = {it["id"] for it in selected_open}
+        same_module_extra = [it for it in same_module_pool if it["id"] not in shown_ids]
+        same_module_total = len(same_module_extra)
+        same_module_items = same_module_extra[:same_module_limit]
+    else:
+        selected_open = open_matches[: max(limit, same_module_limit)]
+        same_module_total = 0
+        same_module_items = []
+
+    return {
+        "project": {
+            "id": pid,
+            "identifier": identifier,
+            "name": project.get("name"),
+        },
+        "queries": phrases,
+        "target_modules": [m.get("name") for m in target_modules],
+        "scanned_formal_count": len(formal_issues),
+        "scanned_intake_count": len(intake_records),
+        "intake_warning": intake_warning,
+        "open_match_total": len(open_matches),
+        "closed_match_total": len(closed_matches),
+        "hidden_closed_matches": hidden_closed_matches,
+        "open_matches": selected_open,
+        "closed_matches": closed_matches[:limit],
+        "same_module_open_total": same_module_total,
+        "same_module_open_items": same_module_items,
+    }
+
+
+def print_search_results(res: dict[str, Any], *, header: str | None = None) -> None:
+    """以易读的研发摘要格式输出查重检索结果。"""
+    proj = res["project"]
+    title_hdr = header or (
+        f"=== 工作项查重检索：{proj['identifier']} · {proj.get('name')} "
+        f"(已扫描 {res['scanned_formal_count']} 正式 + {res['scanned_intake_count']} 收集箱) ==="
+    )
+    print(title_hdr)
+    q_txt = ", ".join(res["queries"]) if res["queries"] else "(仅按模块列出)"
+    m_txt = ", ".join(res["target_modules"]) if res["target_modules"] else "(全项目)"
+    print(f"检索条件: 关键词=[{q_txt}] | 模块=[{m_txt}]")
+    if res.get("intake_warning"):
+        print(f"收集箱提示: 跳过收集箱检索（{res['intake_warning']}）")
+
+    def _print_group(group_title: str, items: list[dict[str, Any]], total: int) -> None:
+        print(f"\n--- {group_title} ({len(items)}" + (f"/{total}" if total > len(items) else "") + ") ---")
+        if not items:
+            print("(无匹配)")
+            return
+        for idx, it in enumerate(items, 1):
+            mods = ", ".join(it["modules"]) if it["modules"] else "未归属模块"
+            cyc_part = f" | 周期: {', '.join(it['cycles'])}" if it["cycles"] else ""
+            lbl_part = f" | 标签: {', '.join(it['labels'])}" if it["labels"] else ""
+            print(
+                f"{idx}. [匹配分 {it['score']}] {it['key']} [{it['state_name']}] "
+                f"{mods}{cyc_part}{lbl_part}"
+            )
+            print(f"   标题: {it['title']}")
+            if it["reasons"]:
+                print(f"   命中: {' · '.join(it['reasons'])}")
+            if it["summary"]:
+                print(f"   摘要: {it['summary']}")
+            if it["browse_url"]:
+                print(f"   链接: {it['browse_url']}")
+
+    _print_group("未关闭 / 收集箱匹配", res["open_matches"], res["open_match_total"])
+    if res["closed_matches"] or res["hidden_closed_matches"] == 0:
+        _print_group("已完成 / 已取消匹配", res["closed_matches"], res["closed_match_total"])
+    elif res["hidden_closed_matches"]:
+        print(f"\n（另有 {res['hidden_closed_matches']} 条已完成/已取消匹配项，去掉 --open-only 可查看）")
+
+    if res["same_module_open_items"]:
+        shown = len(res["same_module_open_items"])
+        total = res["same_module_open_total"]
+        mod_label = ", ".join(res["target_modules"])
+        print(f"\n--- 同模块其余未关闭存量（{mod_label}，显示 {shown}/{total} 项，防换词功能重复）---")
+        for it in res["same_module_open_items"]:
+            print(f"- {it['key']} [{it['state_name']}] {it['title']}")
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    if not ws:
+        raise ValueError("未配置 default_workspace，请通过 --workspace 指定")
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+
+    module_queries = parse_label_args(args.module)
+    res = search_project_work_items(
+        client,
+        project,
+        queries=args.query,
+        module_queries=module_queries,
+        include_intake=not args.no_intake,
+        include_closed=not args.open_only,
+        include_modules=not args.no_modules,
+        limit=args.limit,
+        same_module_limit=args.module_limit,
+        base_url=cfg["base_url"],
+        workspace=ws,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    print_search_results(res)
+    return 0
+
+
 def cmd_create(args: argparse.Namespace) -> int:
     cfg = load_config()
     ws = args.workspace or cfg["workspace"]
@@ -1814,9 +2349,52 @@ def cmd_create(args: argparse.Namespace) -> int:
         if not p.is_file():
             raise FileNotFoundError(f"附件文件不存在: {p}")
 
+    parent_info: dict[str, str] | None = None
+    if getattr(args, "parent", None):
+        p_ws, p_kind, p_val = parse_target(args.parent, ws)
+        if p_ws != ws:
+            raise ValueError(f"父工作项 {args.parent} 所在工作区 ({p_ws}) 与当前工作区 ({ws}) 不一致")
+        parent_raw = client.resolve_issue(p_kind, p_val, pid)
+        if parent_raw.get("project") != pid:
+            raise ValueError(f"父工作项 {args.parent} 不属于当前项目 {identifier}")
+        p_seq = parent_raw.get("sequence_id")
+        p_key = f"{identifier}-{p_seq}" if identifier and p_seq else parent_raw["id"]
+        parent_info = {
+            "id": parent_raw["id"],
+            "key": p_key,
+            "title": (parent_raw.get("name") or "").strip(),
+        }
+
     body_char_count = len(re.sub(r"\s+", "", raw_body))
 
     if args.dry_run:
+        dedup_res: dict[str, Any] | None = None
+        dedup_error: str | None = None
+        if not getattr(args, "skip_dedup", False):
+            try:
+                dedup_query = _strip_title_tag(args.title.strip())
+                if not dedup_query:
+                    dedup_query = _summarize_description(text_to_html(raw_body), max_len=60)
+                if dedup_query or module_queries:
+                    dedup_res = search_project_work_items(
+                        client,
+                        project,
+                        queries=[dedup_query] if dedup_query else None,
+                        module_queries=module_queries or None,
+                        include_intake=True,
+                        include_closed=True,
+                        include_modules=True,
+                        include_cycles=False,
+                        limit=5,
+                        same_module_limit=10,
+                        base_url=cfg["base_url"],
+                        workspace=ws,
+                        preloaded_states=states,
+                        preloaded_modules=all_modules if module_queries else None,
+                    )
+            except Exception as exc:
+                dedup_error = str(exc)
+
         preview = {
             "dry_run": True,
             "project": f"{project.get('name')} ({identifier})",
@@ -1826,6 +2404,7 @@ def cmd_create(args: argparse.Namespace) -> int:
             "labels": [lb.get("name") for lb in chosen_labels],
             "modules": [m.get("name") for m in chosen_modules],
             "cycle": chosen_cycle.get("name") if chosen_cycle else None,
+            "parent": parent_info,
             "assignees": [
                 m.get("display_name") or m.get("first_name") or m.get("email")
                 for m in chosen_assignees
@@ -1834,6 +2413,8 @@ def cmd_create(args: argparse.Namespace) -> int:
             "body_char_count": body_char_count,
             "body": raw_body.strip(),
             "has_initial_comment": bool(raw_comment.strip()),
+            "dedup_check": dedup_res,
+            "dedup_error": dedup_error,
         }
         if args.json:
             print(json.dumps(preview, ensure_ascii=False, indent=2))
@@ -1845,6 +2426,8 @@ def cmd_create(args: argparse.Namespace) -> int:
         print(f"标签: {', '.join(preview['labels']) or '未打标签'}")
         print(f"模块: {', '.join(preview['modules']) or '未归属'}")
         print(f"周期: {preview['cycle'] or '未关联'}")
+        if parent_info:
+            print(f"父工作项: {parent_info['key']} {parent_info['title']}")
         print(f"负责人: {', '.join(preview['assignees']) or '未分配'}")
         if image_paths:
             print(f"拟上传附件: {', '.join(p.name for p in image_paths)}")
@@ -1854,6 +2437,17 @@ def cmd_create(args: argparse.Namespace) -> int:
         if raw_comment.strip():
             print("\n--- 首条外置评论（不污染正文）---")
             print(raw_comment.strip())
+        if dedup_res:
+            print()
+            print_search_results(
+                dedup_res,
+                header=(
+                    f"=== 建前自动查重扫描（已扫描 {dedup_res['scanned_formal_count']} 正式"
+                    f" + {dedup_res['scanned_intake_count']} 收集箱）==="
+                ),
+            )
+        elif dedup_error:
+            print(f"\n[查重提示] 自动查重扫描跳过: {dedup_error}")
         return 0
 
     # 2. 创建工作项
@@ -1869,6 +2463,8 @@ def cmd_create(args: argparse.Namespace) -> int:
         create_payload["labels"] = [lb["id"] for lb in chosen_labels]
     if chosen_assignees:
         create_payload["assignees"] = [m["id"] for m in chosen_assignees]
+    if parent_info:
+        create_payload["parent"] = parent_info["id"]
 
     created = client.request("POST", f"/projects/{pid}/issues/", payload=create_payload)
     issue_id = created["id"]
@@ -1924,6 +2520,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         "labels": [lb.get("name") for lb in chosen_labels],
         "modules": [m.get("name") for m in chosen_modules],
         "cycle": chosen_cycle.get("name") if chosen_cycle else None,
+        "parent": parent_info,
         "uploaded_attachments": len(uploaded_items),
         "initial_comment_id": initial_comment_id,
     }
@@ -1941,6 +2538,8 @@ def cmd_create(args: argparse.Namespace) -> int:
         print(f"- 模块: {', '.join(out['modules'])}")
     if out["cycle"]:
         print(f"- 周期: {out['cycle']}")
+    if parent_info:
+        print(f"- 父工作项: {parent_info['key']} {parent_info['title']}")
     if uploaded_items:
         print(f"- 附件/内嵌图: 已上传 {len(uploaded_items)} 个")
     if initial_comment_id:
@@ -3843,6 +4442,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_meta.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
     p_meta.set_defaults(func=cmd_meta)
 
+    p_search = sub.add_parser(
+        "search",
+        help="检索项目内重复或功能相近的工作项（覆盖正式看板与收集箱，支持同模块存量清单）",
+    )
+    p_search.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_search.add_argument(
+        "--query",
+        "-q",
+        action="append",
+        help="搜索关键词或同义短语（可多次传入或用空格/逗号分隔）",
+    )
+    p_search.add_argument("--module", action="append", help="按模块筛选并顺带列出同模块未关闭存量（支持逗号分隔或多次传入）")
+    p_search.add_argument("--open-only", action="store_true", help="仅查看未关闭项（跳过已完成/已取消）")
+    p_search.add_argument("--no-intake", action="store_true", help="跳过收集箱（Intake）检索")
+    p_search.add_argument("--no-modules", action="store_true", help="跳过反查全部工作项所属模块以加速输出")
+    p_search.add_argument("--limit", type=int, default=15, help="每组匹配结果最大返回条数（默认 15）")
+    p_search.add_argument("--module-limit", type=int, default=25, help="同模块存量兜底清单最大显示条数（默认 25）")
+    p_search.add_argument("--workspace", help="工作区标识（默认读配置）")
+    p_search.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_search.set_defaults(func=cmd_search)
+
     p_create = sub.add_parser("create", help="规范化创建工作项（支持传图、挂模块/周期/标签与首条线索评论）")
     p_create.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
     p_create.add_argument("--title", required=True, help="工作项标题（如 [缺陷] 触发条件与异常现象）")
@@ -3858,11 +4478,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--label", action="append", help="远程已有标签（逗号分隔或多次传入，严禁自造）")
     p_create.add_argument("--module", action="append", help="归属模块名称或 UUID（逗号分隔或多次传入）")
     p_create.add_argument("--cycle", help="关联周期名称或 UUID")
+    p_create.add_argument("--parent", help="可选：父工作项编号（如 RX003-10）、浏览链接或 UUID")
     p_create.add_argument("--assignee", action="append", help="负责人显示名/邮箱/UUID")
     p_create.add_argument("--image", action="append", help="本地截图或附件路径（可多次传入，自动内嵌正文）")
     p_create.add_argument("--comment", help="可选首条评论（用于外置深度排查线索，不污染正文）")
     p_create.add_argument("--comment-file", help="从文件读取首条外置评论")
-    p_create.add_argument("--dry-run", action="store_true", help="仅校验远程元数据并预览，不实际写入 Plane")
+    p_create.add_argument("--dry-run", action="store_true", help="仅校验远程元数据、自动查重并预览，不实际写入 Plane")
+    p_create.add_argument("--skip-dedup", action="store_true", help="跳过 --dry-run 时的建前自动查重扫描")
     p_create.add_argument("--workspace", help="工作区标识（默认读配置）")
     p_create.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
     p_create.set_defaults(func=cmd_create)
