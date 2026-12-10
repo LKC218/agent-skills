@@ -2783,18 +2783,18 @@ CYCLE_THEME_BLACKLIST = (
 )
 CYCLE_RECOMMENDED_FALLBACK_THEMES = ("稳定性修复", "体验优化", "热修复")
 CYCLE_VERSION_RE = re.compile(
-    r"^v?(\d+\.\d+\.\d+(?:\.\d+)?)(?:-([a-zA-Z][a-zA-Z0-9]*)\.(\d+))?$"
+    r"^v?(\d+\.\d+\.\d+(?:\.\d+)?)(?:-([a-zA-Z][a-zA-Z0-9]*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?)?$"
 )
 CYCLE_NAME_RE = re.compile(
-    r"^(v\d+\.\d+\.\d+(?:\.\d+)?(?:-[a-z][a-z0-9]*\.\d+)?)\s*\(([^)]+)\)(?:\s*[·•]\s*(.+))?$",
+    r"^(v\d+\.\d+\.\d+(?:\.\d+)?(?:-[a-z][a-z0-9]*\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?)?)\s*\(([^)]+)\)(?:\s*[·•]\s*(.+))?$",
     re.IGNORECASE,
 )
 ROLLOVER_BLOCK_RE = re.compile(
-    r"^\s*(<blockquote\b[^>]*>.*?</blockquote>)",
+    r"^\s*(?:<div\b[^>]*>\s*)*(<blockquote\b[^>]*>.*?</blockquote>)",
     re.IGNORECASE | re.DOTALL,
 )
 VERSION_TOKEN_RE = re.compile(
-    r"\bv\d+\.\d+\.\d+(?:\.\d+)?(?:-[a-z][a-z0-9]*\.\d+)?\b",
+    r"\bv\d+\.\d+\.\d+(?:\.\d+)?(?:-[a-z][a-z0-9]*\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?)?\b",
     re.IGNORECASE,
 )
 
@@ -2807,10 +2807,12 @@ def extract_cycle_version_label(cycle: dict[str, Any]) -> str:
 
 
 def short_cycle_round_label(version_str: str) -> str:
-    """将 v0.2.54-test.1 压缩为 test.1（若无预发布通道则返回完整版本号）。"""
+    """将 v0.2.54-test.7.0 / v0.2.54-test.1 压缩为 test.7.0 / test.1（若无预发布通道则返回完整版本号）。"""
     try:
         info = split_cycle_version(version_str)
         if info.get("channel") and info.get("iteration") is not None:
+            if info.get("sub_iteration") is not None:
+                return f"{info['channel']}.{info['iteration']}.{info['sub_iteration']}"
             return f"{info['channel']}.{info['iteration']}"
         return str(info["version"])
     except ValueError:
@@ -2841,54 +2843,92 @@ def extract_completed_date_beijing(issue_like: dict[str, Any]) -> str:
 
 
 def parse_rollover_banner(description_html: str | None) -> dict[str, Any] | None:
-    """解析正文顶部的「周期流转」引用块。"""
+    """解析正文顶部的「周期流转」引用块（兼容 TipTap 外层 div 包裹及历史连续堆叠块）。"""
     raw = (description_html or "").strip()
     if not raw:
         return None
     m = ROLLOVER_BLOCK_RE.match(raw)
     if not m:
         return None
-    block_html = m.group(1)
-    plain = html_to_text(block_html)
-    if "周期流转" not in plain:
+    block_start = m.start(1)
+    block_end = m.end(1)
+    blocks = [m.group(1)]
+
+    # 若正文最前面连续出现多个历史「周期流转」引用块，合并消费整个连续片段避免堆叠
+    while True:
+        tail = raw[block_end:]
+        m_next = ROLLOVER_BLOCK_RE.match(tail)
+        if not m_next:
+            break
+        next_plain = html_to_text(m_next.group(1))
+        if "周期流转" not in next_plain:
+            break
+        blocks.append(m_next.group(1))
+        block_end += m_next.end(1)
+
+    parsed_blocks: list[dict[str, Any]] = []
+    for block_html in blocks:
+        plain = html_to_text(block_html)
+        if "周期流转" not in plain:
+            continue
+        lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+        flow_line = next((ln for ln in lines if "周期流转" in ln), plain)
+        done_line = next((ln for ln in lines if "完成版本" in ln), "")
+
+        unfinished: list[str] = []
+        to_ver: str | None = None
+        if "未完成" in flow_line:
+            before_part, after_part = flow_line.split("未完成", 1)
+            unfinished = VERSION_TOKEN_RE.findall(before_part)
+            after_vers = VERSION_TOKEN_RE.findall(after_part)
+            if after_vers:
+                to_ver = after_vers[0]
+        else:
+            all_vers = VERSION_TOKEN_RE.findall(flow_line)
+            if len(all_vers) >= 2:
+                unfinished = all_vers[:-1]
+                to_ver = all_vers[-1]
+            elif all_vers:
+                unfinished = all_vers
+
+        status_match = re.search(r"移入时状态[:：]\s*([^）)]+)", flow_line)
+        status_val = status_match.group(1).strip() if status_match else None
+        done_vers = VERSION_TOKEN_RE.findall(done_line)
+        completed_ver = done_vers[0] if done_vers else None
+        done_date_match = re.search(r"(\d{4}-\d{2}-\d{2})", done_line)
+        completed_date = done_date_match.group(1) if done_date_match else None
+        parsed_blocks.append(
+            {
+                "unfinished": unfinished,
+                "to_ver": to_ver,
+                "status": status_val,
+                "completed_ver": completed_ver,
+                "completed_date": completed_date,
+            }
+        )
+
+    if not parsed_blocks:
         return None
 
-    lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
-    flow_line = next((ln for ln in lines if "周期流转" in ln), plain)
-    done_line = next((ln for ln in lines if "完成版本" in ln), "")
+    # 合并链路：保留最久来源版本在链首，取最顶部的目标版本与移入时状态
+    merged_unfinished: list[str] = []
+    for pb in reversed(parsed_blocks):
+        for v in pb["unfinished"]:
+            if v and v not in merged_unfinished:
+                merged_unfinished.append(v)
+        tv = pb["to_ver"]
+        if pb is not parsed_blocks[0] and tv and tv not in merged_unfinished:
+            merged_unfinished.append(tv)
 
-    unfinished: list[str] = []
-    to_ver: str | None = None
-    if "未完成" in flow_line:
-        before_part, after_part = flow_line.split("未完成", 1)
-        unfinished = VERSION_TOKEN_RE.findall(before_part)
-        after_vers = VERSION_TOKEN_RE.findall(after_part)
-        if after_vers:
-            to_ver = after_vers[0]
-    else:
-        all_vers = VERSION_TOKEN_RE.findall(flow_line)
-        if len(all_vers) >= 2:
-            unfinished = all_vers[:-1]
-            to_ver = all_vers[-1]
-        elif all_vers:
-            unfinished = all_vers
-
-    status_match = re.search(r"移入时状态[:：]\s*([^）)]+)", flow_line)
-    status_val = status_match.group(1).strip() if status_match else None
-
-    done_vers = VERSION_TOKEN_RE.findall(done_line)
-    completed_ver = done_vers[0] if done_vers else None
-    done_date_match = re.search(r"(\d{4}-\d{2}-\d{2})", done_line)
-    completed_date = done_date_match.group(1) if done_date_match else None
-
+    top = parsed_blocks[0]
     return {
-        "block_html": block_html,
-        "span": m.span(0),
-        "unfinished_versions": unfinished,
-        "to_version": to_ver,
-        "status": status_val,
-        "completed_version": completed_ver,
-        "completed_date": completed_date,
+        "block_html": raw[block_start:block_end],
+        "span": (block_start, block_end),
+        "unfinished_versions": merged_unfinished,
+        "to_version": top["to_ver"],
+        "status": top["status"],
+        "completed_version": top["completed_ver"],
+        "completed_date": top["completed_date"],
     }
 
 
@@ -2939,8 +2979,9 @@ def upsert_rollover_banner(
             state_name=state_name or existing.get("status"),
             completed_version=None,
         )
+        prefix = raw[: existing["span"][0]]
         rest = raw[existing["span"][1] :].lstrip()
-        new_html = f"{banner}{rest}" if rest else banner
+        new_html = f"{prefix}{banner}{rest}" if rest else f"{prefix}{banner}"
     else:
         unfinished = [from_version]
         banner = build_rollover_banner_html(
@@ -2982,30 +3023,40 @@ def fill_rollover_completed_version(
         completed_version=completed_version,
         completed_date=eff_date,
     )
+    prefix = raw[: existing["span"][0]]
     rest = raw[existing["span"][1] :].lstrip()
-    return (f"{banner}{rest}" if rest else banner), True
+    return (f"{prefix}{banner}{rest}" if rest else f"{prefix}{banner}"), True
 
 
 def split_cycle_version(raw: str) -> dict[str, Any]:
-    """解析版本号为基线版本与预发布通道信息，支持 v0.2.54 / v0.2.54.1 / v0.2.54-test.1 / v0.2.54-beta.1。"""
+    """解析版本号为基线版本与预发布通道信息，支持 v0.2.54 / v0.2.54.1 / v0.2.54-test.1 / v0.2.54-test.7.0 / v0.2.54-beta.1。"""
     val = (raw or "").strip()
     if not val:
-        raise ValueError("版本号不能为空，示例: v0.2.54 或 v0.2.54-test.1")
+        raise ValueError("版本号不能为空，示例: v0.2.54 或 v0.2.54-test.7.0")
     m = CYCLE_VERSION_RE.match(val)
     if not m:
         raise ValueError(
             f"版本号格式不规范: '{raw}'（应为三段式/四段热修或预发布格式，"
-            "如 v0.2.54、v0.2.54.1、v0.2.54-test.1、v0.2.54-beta.1）"
+            "如 v0.2.54、v0.2.54.1、v0.2.54-test.1、v0.2.54-test.7.0、v0.2.54-beta.1；预发布数字段禁止前导零）"
         )
     base = f"v{m.group(1)}"
     channel = m.group(2).lower() if m.group(2) else None
     iteration = int(m.group(3)) if m.group(3) is not None else None
-    full = f"{base}-{channel}.{iteration}" if channel is not None else base
+    sub_iteration = int(m.group(4)) if m.group(4) is not None else None
+    if channel is not None:
+        full = (
+            f"{base}-{channel}.{iteration}.{sub_iteration}"
+            if sub_iteration is not None
+            else f"{base}-{channel}.{iteration}"
+        )
+    else:
+        full = base
     return {
         "version": full,
         "base_version": base,
         "channel": channel,
         "iteration": iteration,
+        "sub_iteration": sub_iteration,
     }
 
 
@@ -3063,7 +3114,7 @@ def format_cycle_name(
 
 
 def parse_cycle_name(name: str) -> dict[str, Any] | None:
-    """解析符合规范的周期名称，返回 {version, base_version, channel, iteration, date_range, theme}；不符合返回 None。"""
+    """解析符合规范的周期名称，返回 {version, base_version, channel, iteration, sub_iteration, date_range, theme}；不符合返回 None。"""
     m = CYCLE_NAME_RE.match((name or "").strip())
     if not m:
         return None
@@ -3073,6 +3124,7 @@ def parse_cycle_name(name: str) -> dict[str, Any] | None:
         "base_version": parts["base_version"],
         "channel": parts["channel"],
         "iteration": parts["iteration"],
+        "sub_iteration": parts.get("sub_iteration"),
         "date_range": m.group(2).strip(),
         "theme": m.group(3).strip() if m.group(3) else None,
     }
@@ -4196,13 +4248,14 @@ def cmd_cycle_report(args: argparse.Namespace) -> int:
             f"当前项目周期: {available or '(无)'}"
         )
 
-    def _cyc_sort_key(c: dict[str, Any]) -> tuple[int, int, str]:
+    def _cyc_sort_key(c: dict[str, Any]) -> tuple[int, int, int, str]:
         p = parse_cycle_name(c.get("name") or "") or {}
         ch = p.get("channel") or "zzz"
         ch_rank = {"alpha": 1, "test": 2, "beta": 3, "rc": 4, "zzz": 5}.get(ch, 6)
         it_num = int(p.get("iteration") or 0)
+        sub_num = -1 if p.get("sub_iteration") is None else int(p["sub_iteration"])
         s_dt, _ = extract_cycle_dates(c)
-        return (ch_rank, it_num, s_dt.isoformat() if s_dt else (c.get("name") or ""))
+        return (ch_rank, it_num, sub_num, s_dt.isoformat() if s_dt else (c.get("name") or ""))
 
     matched_cycles.sort(key=_cyc_sort_key)
     matched_ids = {c["id"] for c in matched_cycles}
