@@ -369,13 +369,20 @@ def resolve_module(modules: list[dict[str, Any]], query: str) -> dict[str, Any]:
 
 
 def resolve_cycle(cycles: list[dict[str, Any]], query: str) -> dict[str, Any]:
-    """按 UUID、精确名称或唯一模糊名称匹配项目内周期。"""
+    """按 UUID、精确名称、精确版本号或唯一模糊名称匹配项目内周期。"""
     q = query.strip().lower()
     matched = [
         c
         for c in cycles
         if (c.get("id") or "").lower() == q or (c.get("name") or "").strip().lower() == q
     ]
+    if not matched:
+        q_ver = q if q.startswith("v") else f"v{q}"
+        matched = [
+            c
+            for c in cycles
+            if (parse_cycle_name(c.get("name") or "") or {}).get("version", "").lower() == q_ver
+        ]
     if not matched:
         matched = [c for c in cycles if q in (c.get("name") or "").strip().lower()]
     if len(matched) != 1:
@@ -1364,9 +1371,28 @@ def cmd_close(args: argparse.Namespace) -> int:
             patch_payload["state"] = chosen_state["id"]
             target_group = chosen_state.get("group") or "started"
     else:
-        effective_state = args.state if args.state is not None else "Done"
-        if effective_state.strip().lower() != "none":
-            chosen_state = resolve_state(client, pid, effective_state)
+        if args.state is None:
+            all_states = get_project_states(client, pid)
+            completed_states = [
+                s for s in all_states if (s.get("group") or "").lower() == "completed"
+            ]
+            if len(completed_states) == 1:
+                chosen_state = completed_states[0]
+            else:
+                preferred = ("done", "已完成", "完成", "completed")
+                matched_done = [
+                    s
+                    for s in completed_states
+                    if (s.get("name") or "").strip().lower() in preferred
+                ]
+                if len(matched_done) == 1:
+                    chosen_state = matched_done[0]
+                else:
+                    chosen_state = resolve_state(client, pid, "Done")
+            patch_payload["state"] = chosen_state["id"]
+            target_group = chosen_state.get("group") or "completed"
+        elif args.state.strip().lower() != "none":
+            chosen_state = resolve_state(client, pid, args.state)
             patch_payload["state"] = chosen_state["id"]
             target_group = chosen_state.get("group") or "completed"
 
@@ -1409,10 +1435,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         payload={"comment_html": comment_html},
     )
 
-    if patch_payload:
-        client.request("PATCH", f"/projects/{pid}/issues/{issue_id}/", payload=patch_payload)
-
     attached_cycle_name: str | None = None
+    completed_cycle_ver: str | None = None
     missing_cycle_hint: str | None = None
     if getattr(args, "cycle", None):
         all_cycles = get_project_cycles(client, pid)
@@ -1423,11 +1447,14 @@ def cmd_close(args: argparse.Namespace) -> int:
             payload={"issues": [issue_id]},
         )
         attached_cycle_name = chosen_cycle.get("name") or chosen_cycle["id"]
+        completed_cycle_ver = extract_cycle_version_label(chosen_cycle)
     elif args.mode == "done":
         try:
             all_cycles = get_project_cycles(client, pid)
             existing_cycles = find_issue_cycles(client, pid, issue_id, cycles=all_cycles)
-            if not existing_cycles:
+            if existing_cycles:
+                completed_cycle_ver = extract_cycle_version_label(existing_cycles[0])
+            else:
                 active_cycles = [c for c in all_cycles if classify_cycle_status(c) == "active"]
                 if active_cycles:
                     active_names = ", ".join(c.get("name") or c.get("id", "") for c in active_cycles)
@@ -1439,6 +1466,24 @@ def cmd_close(args: argparse.Namespace) -> int:
                     missing_cycle_hint = "该工作项尚未归属任何版本周期，建议核对是否需补挂至对应发版周期"
         except Exception:
             pass
+
+    rollover_filled_ver: str | None = None
+    rollover_filled_date: str | None = None
+    if args.mode == "done" and completed_cycle_ver:
+        base_desc = patch_payload.get("description_html", issue.get("description_html") or "")
+        done_date = final_target or extract_completed_date_beijing(issue)
+        updated_desc, did_fill = fill_rollover_completed_version(
+            base_desc,
+            completed_cycle_ver,
+            completed_date=done_date,
+        )
+        if did_fill:
+            patch_payload["description_html"] = updated_desc
+            rollover_filled_ver = completed_cycle_ver
+            rollover_filled_date = done_date
+
+    if patch_payload:
+        client.request("PATCH", f"/projects/{pid}/issues/{issue_id}/", payload=patch_payload)
 
     print(f"闭环完成: {val}")
     print(f"- 交付评论: comment_id={comment.get('id')}")
@@ -1457,6 +1502,9 @@ def cmd_close(args: argparse.Namespace) -> int:
         print(f"- 标签变更: {' | '.join(parts)}")
     if attached_cycle_name:
         print(f"- 关联周期: {attached_cycle_name}")
+    if rollover_filled_ver:
+        date_suffix = f"（{rollover_filled_date}）" if rollover_filled_date else ""
+        print(f"- 完成版本回填: 正文顶部周期流转块已自动回填完成版本 {rollover_filled_ver}{date_suffix}")
     if final_start or final_target:
         print(f"- 计划日期: {final_start or '-'} ~ {final_target or '-'}")
     if missing_cycle_hint:
@@ -2135,22 +2183,236 @@ CYCLE_THEME_BLACKLIST = (
     "迭代",
 )
 CYCLE_RECOMMENDED_FALLBACK_THEMES = ("稳定性修复", "体验优化", "热修复")
+CYCLE_VERSION_RE = re.compile(
+    r"^v?(\d+\.\d+\.\d+(?:\.\d+)?)(?:-([a-zA-Z][a-zA-Z0-9]*)\.(\d+))?$"
+)
 CYCLE_NAME_RE = re.compile(
-    r"^(v\d+\.\d+\.\d+(?:\.\d+)?)\s*\(([^)]+)\)(?:\s*[·•]\s*(.+))?$",
+    r"^(v\d+\.\d+\.\d+(?:\.\d+)?(?:-[a-z][a-z0-9]*\.\d+)?)\s*\(([^)]+)\)(?:\s*[·•]\s*(.+))?$",
+    re.IGNORECASE,
+)
+ROLLOVER_BLOCK_RE = re.compile(
+    r"^\s*(<blockquote\b[^>]*>.*?</blockquote>)",
+    re.IGNORECASE | re.DOTALL,
+)
+VERSION_TOKEN_RE = re.compile(
+    r"\bv\d+\.\d+\.\d+(?:\.\d+)?(?:-[a-z][a-z0-9]*\.\d+)?\b",
     re.IGNORECASE,
 )
 
 
-def normalize_cycle_version(raw: str) -> str:
-    """将版本号规范为 vX.Y.Z（支持四段热修 vX.Y.Z.H）。"""
+def extract_cycle_version_label(cycle: dict[str, Any]) -> str:
+    """提取周期的紧凑版本号（如 v0.2.54-test.1），非规范命名则回退周期名。"""
+    name = (cycle.get("name") or "").strip()
+    parsed = parse_cycle_name(name)
+    return str(parsed["version"]) if parsed and parsed.get("version") else name
+
+
+def short_cycle_round_label(version_str: str) -> str:
+    """将 v0.2.54-test.1 压缩为 test.1（若无预发布通道则返回完整版本号）。"""
+    try:
+        info = split_cycle_version(version_str)
+        if info.get("channel") and info.get("iteration") is not None:
+            return f"{info['channel']}.{info['iteration']}"
+        return str(info["version"])
+    except ValueError:
+        return version_str
+
+
+def extract_completed_date_beijing(issue_like: dict[str, Any]) -> str:
+    """提取工作项的完成日期（北京时间 YYYY-MM-DD）：优先 completed_at -> target_date -> 今日。"""
+    completed_at = issue_like.get("completed_at")
+    if completed_at:
+        raw = str(completed_at).strip()
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+        except ValueError:
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})", raw)
+            if m:
+                return m.group(1)
+    target_date = issue_like.get("target_date")
+    if target_date:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})", str(target_date).strip())
+        if m:
+            return m.group(1)
+    return today_beijing()
+
+
+def parse_rollover_banner(description_html: str | None) -> dict[str, Any] | None:
+    """解析正文顶部的「周期流转」引用块。"""
+    raw = (description_html or "").strip()
+    if not raw:
+        return None
+    m = ROLLOVER_BLOCK_RE.match(raw)
+    if not m:
+        return None
+    block_html = m.group(1)
+    plain = html_to_text(block_html)
+    if "周期流转" not in plain:
+        return None
+
+    lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    flow_line = next((ln for ln in lines if "周期流转" in ln), plain)
+    done_line = next((ln for ln in lines if "完成版本" in ln), "")
+
+    unfinished: list[str] = []
+    to_ver: str | None = None
+    if "未完成" in flow_line:
+        before_part, after_part = flow_line.split("未完成", 1)
+        unfinished = VERSION_TOKEN_RE.findall(before_part)
+        after_vers = VERSION_TOKEN_RE.findall(after_part)
+        if after_vers:
+            to_ver = after_vers[0]
+    else:
+        all_vers = VERSION_TOKEN_RE.findall(flow_line)
+        if len(all_vers) >= 2:
+            unfinished = all_vers[:-1]
+            to_ver = all_vers[-1]
+        elif all_vers:
+            unfinished = all_vers
+
+    status_match = re.search(r"移入时状态[:：]\s*([^）)]+)", flow_line)
+    status_val = status_match.group(1).strip() if status_match else None
+
+    done_vers = VERSION_TOKEN_RE.findall(done_line)
+    completed_ver = done_vers[0] if done_vers else None
+    done_date_match = re.search(r"(\d{4}-\d{2}-\d{2})", done_line)
+    completed_date = done_date_match.group(1) if done_date_match else None
+
+    return {
+        "block_html": block_html,
+        "span": m.span(0),
+        "unfinished_versions": unfinished,
+        "to_version": to_ver,
+        "status": status_val,
+        "completed_version": completed_ver,
+        "completed_date": completed_date,
+    }
+
+
+def build_rollover_banner_html(
+    unfinished_versions: list[str],
+    to_version: str,
+    *,
+    state_name: str | None = None,
+    completed_version: str | None = None,
+    completed_date: str | None = None,
+) -> str:
+    """生成 Plane 正文顶部的两行结构化「周期流转」引用块（样式 B：完成版本 + 日期）。"""
+    dedup_unfinished: list[str] = []
+    for v in unfinished_versions:
+        if v and v not in dedup_unfinished:
+            dedup_unfinished.append(v)
+    chain_html = " → ".join(f"<code>{html.escape(v)}</code>" for v in dedup_unfinished)
+    status_suffix = f"（移入时状态：{html.escape(state_name)}）" if state_name else ""
+    line1 = (
+        f"<p><strong>周期流转</strong>：{chain_html} 未完成移入 "
+        f"<code>{html.escape(to_version)}</code>{status_suffix}</p>"
+    )
+    if completed_version:
+        date_suffix = f"（{html.escape(completed_date)}）" if completed_date else ""
+        line2 = f"<p><strong>完成版本</strong>：<code>{html.escape(completed_version)}</code>{date_suffix}</p>"
+    else:
+        line2 = "<p><strong>完成版本</strong>：待定（<code>.x</code>）</p>"
+    return f"<blockquote>{line1}{line2}</blockquote>"
+
+
+def upsert_rollover_banner(
+    description_html: str | None,
+    from_version: str,
+    to_version: str,
+    *,
+    state_name: str | None = None,
+) -> tuple[str, str]:
+    """在正文最前面插入或原地更新「周期流转」引用块，返回 (new_html, preview_line)。"""
+    raw = (description_html or "").strip()
+    existing = parse_rollover_banner(raw)
+    if existing:
+        unfinished = list(existing["unfinished_versions"])
+        if from_version and from_version not in unfinished:
+            unfinished.append(from_version)
+        banner = build_rollover_banner_html(
+            unfinished,
+            to_version,
+            state_name=state_name or existing.get("status"),
+            completed_version=None,
+        )
+        rest = raw[existing["span"][1] :].lstrip()
+        new_html = f"{banner}{rest}" if rest else banner
+    else:
+        unfinished = [from_version]
+        banner = build_rollover_banner_html(
+            unfinished,
+            to_version,
+            state_name=state_name,
+            completed_version=None,
+        )
+        new_html = f"{banner}{raw}" if raw and raw != "<p></p>" else banner
+    chain_txt = " → ".join(unfinished)
+    status_txt = f"（移入时状态：{state_name}）" if state_name else ""
+    preview = f"周期流转：{chain_txt} 未完成移入 {to_version}{status_txt} | 完成版本：待定（.x）"
+    return new_html, preview
+
+
+def fill_rollover_completed_version(
+    description_html: str | None,
+    completed_version: str,
+    *,
+    completed_date: str | None = None,
+) -> tuple[str, bool]:
+    """闭环完成时，若正文顶部存在未回填的「周期流转」块，自动回填完成版本与完成日期（样式 B）。"""
+    raw = (description_html or "").strip()
+    existing = parse_rollover_banner(raw)
+    if not existing:
+        return raw, False
+    eff_date = completed_date or today_beijing()
+    if (
+        existing.get("completed_version") == completed_version
+        and existing.get("completed_date") == eff_date
+    ):
+        return raw, False
+    unfinished = existing["unfinished_versions"]
+    to_ver = existing.get("to_version") or completed_version
+    banner = build_rollover_banner_html(
+        unfinished,
+        to_ver,
+        state_name=existing.get("status"),
+        completed_version=completed_version,
+        completed_date=eff_date,
+    )
+    rest = raw[existing["span"][1] :].lstrip()
+    return (f"{banner}{rest}" if rest else banner), True
+
+
+def split_cycle_version(raw: str) -> dict[str, Any]:
+    """解析版本号为基线版本与预发布通道信息，支持 v0.2.54 / v0.2.54.1 / v0.2.54-test.1 / v0.2.54-beta.1。"""
     val = (raw or "").strip()
     if not val:
-        raise ValueError("版本号不能为空，示例: v0.2.54")
-    if val[0] in ("v", "V"):
-        val = val[1:]
-    if not re.match(r"^\d+\.\d+\.\d+(?:\.\d+)?$", val):
-        raise ValueError(f"版本号格式不规范: '{raw}'（应为三段式或四段热修，如 v0.2.54 或 v0.2.54.1）")
-    return f"v{val}"
+        raise ValueError("版本号不能为空，示例: v0.2.54 或 v0.2.54-test.1")
+    m = CYCLE_VERSION_RE.match(val)
+    if not m:
+        raise ValueError(
+            f"版本号格式不规范: '{raw}'（应为三段式/四段热修或预发布格式，"
+            "如 v0.2.54、v0.2.54.1、v0.2.54-test.1、v0.2.54-beta.1）"
+        )
+    base = f"v{m.group(1)}"
+    channel = m.group(2).lower() if m.group(2) else None
+    iteration = int(m.group(3)) if m.group(3) is not None else None
+    full = f"{base}-{channel}.{iteration}" if channel is not None else base
+    return {
+        "version": full,
+        "base_version": base,
+        "channel": channel,
+        "iteration": iteration,
+    }
+
+
+def normalize_cycle_version(raw: str) -> str:
+    """将版本号规范为 vX.Y.Z（支持四段热修 vX.Y.Z.H 与预发布 vX.Y.Z-test.N / vX.Y.Z-beta.N）。"""
+    return str(split_cycle_version(raw)["version"])
 
 
 def parse_iso_date(raw: str) -> date:
@@ -2201,13 +2463,17 @@ def format_cycle_name(
     return f"{base} · {clean_theme}"
 
 
-def parse_cycle_name(name: str) -> dict[str, str | None] | None:
-    """解析符合规范的周期名称，返回 {version, date_range, theme}；不符合规范返回 None。"""
+def parse_cycle_name(name: str) -> dict[str, Any] | None:
+    """解析符合规范的周期名称，返回 {version, base_version, channel, iteration, date_range, theme}；不符合返回 None。"""
     m = CYCLE_NAME_RE.match((name or "").strip())
     if not m:
         return None
+    parts = split_cycle_version(m.group(1))
     return {
-        "version": m.group(1),
+        "version": parts["version"],
+        "base_version": parts["base_version"],
+        "channel": parts["channel"],
+        "iteration": parts["iteration"],
         "date_range": m.group(2).strip(),
         "theme": m.group(3).strip() if m.group(3) else None,
     }
@@ -2372,6 +2638,7 @@ def build_project_issue_index(
         st = state_map.get(iss.get("state") or "", {})
         cycs = issue_to_cycles.get(iid, [])
         mods = issue_to_modules.get(iid, [])
+        rollover_info = parse_rollover_banner(iss.get("description_html"))
         item = {
             "id": iid,
             "key": key,
@@ -2390,6 +2657,10 @@ def build_project_issue_index(
             "module_ids": [m["id"] for m in mods],
             "cycles": [c.get("name") or c["id"] for c in cycs],
             "cycle_ids": [c["id"] for c in cycs],
+            "has_rollover_banner": rollover_info is not None,
+            "rollover_from": rollover_info["unfinished_versions"] if rollover_info else [],
+            "rollover_completed": rollover_info.get("completed_version") if rollover_info else None,
+            "rollover_completed_date": rollover_info.get("completed_date") if rollover_info else None,
         }
         enriched.append(item)
         key_to_item[key.upper()] = item
@@ -2979,6 +3250,20 @@ def cmd_cycle_transfer(args: argparse.Namespace) -> int:
         and (args.include_backlog or it["state_group"] != "backlog")
     ]
 
+    src_ver = extract_cycle_version_label(src)
+    dst_ver = extract_cycle_version_label(dst)
+    write_banner = not bool(getattr(args, "no_banner", False))
+    backfill_candidates = [
+        it
+        for it in completed_items
+        if write_banner
+        and it.get("has_rollover_banner")
+        and (
+            it.get("rollover_completed") != src_ver
+            or not it.get("rollover_completed_date")
+        )
+    ]
+
     if args.dry_run:
         if args.json:
             print(
@@ -2987,7 +3272,12 @@ def cmd_cycle_transfer(args: argparse.Namespace) -> int:
                         "dry_run": True,
                         "from_cycle": src.get("name"),
                         "to_cycle": dst.get("name"),
+                        "from_version": src_ver,
+                        "to_version": dst_ver,
+                        "write_banner": write_banner,
                         "stay_completed_count": len(completed_items),
+                        "backfill_completed_count": len(backfill_candidates),
+                        "backfill_keys": [it["key"] for it in backfill_candidates],
                         "skipped_backlog_count": 0 if args.include_backlog else len(backlog_items),
                         "transfer_count": len(movable_items),
                         "items": movable_items,
@@ -3000,23 +3290,58 @@ def cmd_cycle_transfer(args: argparse.Namespace) -> int:
             print("=== 未完成项结转预览 (--dry-run，未写入 Plane) ===")
             print(f"源周期: {src.get('name')} -> 目标周期: {dst.get('name')}")
             print(
-                f"保留在源周期（已完成）: {len(completed_items)} 项 | "
-                f"拟结转未完成项: {len(movable_items)} 项"
+                f"保留在源周期（已完成）: {len(completed_items)} 项（其中待自动回填完成版本: {len(backfill_candidates)} 项） | "
+                f"拟结转未完成项: {len(movable_items)} 项 | "
+                f"正文顶部周期流转标记: {'开启' if write_banner else '关闭(--no-banner)'}"
             )
+            if backfill_candidates:
+                print("\n--- 源周期已完成顺延项自动回填预览 ---")
+                for it in backfill_candidates:
+                    done_dt = extract_completed_date_beijing(it)
+                    print(f"- {it['key']} [已完成] {it['name']} -> 完成版本：{src_ver}（{done_dt}）")
             if not args.include_backlog and backlog_items:
                 print(
                     f"默认跳过待规划(backlog): {len(backlog_items)} 项"
                     "（建议用 cycle assign --clear 移出周期，或追加 --include-backlog 一并结转）"
                 )
+            if movable_items:
+                print("\n--- 拟结转未完成项 ---")
             for it in movable_items:
                 print(f"- {it['key']} [{it['state_name']}] {it['name']}")
+                if write_banner:
+                    prev_chain = list(it.get("rollover_from") or [])
+                    if src_ver not in prev_chain:
+                        prev_chain.append(src_ver)
+                    print(
+                        f"  ↳ 正文顶部写入: 周期流转：{' → '.join(prev_chain)} 未完成移入 {dst_ver}"
+                        f"（移入时状态：{it['state_name']}） | 完成版本：待定（.x）"
+                    )
         return 0
 
-    if not movable_items:
-        print(f"源周期 '{src.get('name')}' 没有需要结转的未完成项。")
+    if not movable_items and not backfill_candidates:
+        print(f"源周期 '{src.get('name')}' 没有需要结转的未完成项，也没有待回填的已完成顺延项。")
         return 0
 
-    # 执行迁移：先移出源周期，再按每批 10 条安全加入目标周期（防 Plane 批量静默截断）
+    # 1. 自动回填留在源周期中已完成的顺延项（把 待定(.x) 闭合为 src_ver（YYYY-MM-DD））
+    backfilled: list[dict[str, str]] = []
+    for it in backfill_candidates:
+        detail = client.request("GET", f"/projects/{pid}/issues/{it['id']}/")
+        cur_html = detail.get("description_html") or ""
+        done_dt = extract_completed_date_beijing(detail)
+        new_html, did_fill = fill_rollover_completed_version(
+            cur_html,
+            src_ver,
+            completed_date=done_dt,
+        )
+        if did_fill:
+            client.request(
+                "PATCH",
+                f"/projects/{pid}/issues/{it['id']}/",
+                payload={"description_html": new_html},
+            )
+            backfilled.append({"key": it["key"], "completed": f"{src_ver}（{done_dt}）"})
+
+    # 2. 执行未完成项迁移：先移出源周期，再按每批 10 条安全加入目标周期（防 Plane 批量静默截断）
     for it in movable_items:
         client.request("DELETE", f"/projects/{pid}/cycles/{src['id']}/cycle-issues/{it['id']}/")
     ids = [it["id"] for it in movable_items]
@@ -3027,6 +3352,25 @@ def cmd_cycle_transfer(args: argparse.Namespace) -> int:
             payload={"issues": ids[i : i + 10]},
         )
 
+    # 3. 在被结转工作项的正文最前面插入或原地更新「周期流转」引用块（留好完成版本 .x 口子）
+    banner_updated: list[dict[str, str]] = []
+    if write_banner:
+        for it in movable_items:
+            detail = client.request("GET", f"/projects/{pid}/issues/{it['id']}/")
+            cur_html = detail.get("description_html") or ""
+            new_html, preview_line = upsert_rollover_banner(
+                cur_html,
+                src_ver,
+                dst_ver,
+                state_name=it["state_name"],
+            )
+            client.request(
+                "PATCH",
+                f"/projects/{pid}/issues/{it['id']}/",
+                payload={"description_html": new_html},
+            )
+            banner_updated.append({"key": it["key"], "banner": preview_line})
+
     if args.json:
         print(
             json.dumps(
@@ -3035,6 +3379,10 @@ def cmd_cycle_transfer(args: argparse.Namespace) -> int:
                     "to_cycle": dst.get("name"),
                     "transferred_count": len(movable_items),
                     "keys": [it["key"] for it in movable_items],
+                    "banner_updated_count": len(banner_updated),
+                    "banners": banner_updated,
+                    "backfilled_count": len(backfilled),
+                    "backfilled": backfilled,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -3042,9 +3390,418 @@ def cmd_cycle_transfer(args: argparse.Namespace) -> int:
         )
     else:
         print(f"未完成项结转完成: {src.get('name')} -> {dst.get('name')}")
-        print(f"- 已结转: {len(movable_items)} 项（{', '.join(it['key'] for it in movable_items)}）")
+        if movable_items:
+            print(f"- 已结转: {len(movable_items)} 项（{', '.join(it['key'] for it in movable_items)}）")
+            if write_banner:
+                print(f"- 正文顶部周期流转块已写入/更新: {len(banner_updated)} 项（已留好「完成版本：待定（.x）」口子）")
+        if backfilled:
+            print(
+                f"- 源周期已完成顺延项已自动回填完成版本: {len(backfilled)} 项"
+                f"（{', '.join(b['key'] for b in backfilled)} -> {src_ver}）"
+            )
         if not args.include_backlog and backlog_items:
             print(f"- 未动待规划项: {len(backlog_items)} 项（如需清空周期归属请执行 cycle assign --clear）")
+    return 0
+
+
+def cmd_cycle_backfill(args: argparse.Namespace) -> int:
+    """批量回填指定周期（默认当前活跃周期）中已完成顺延项的顶部「完成版本（YYYY-MM-DD）」。"""
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    pid = project["id"]
+    idx = build_project_issue_index(client, project, include_modules=False)
+
+    if args.cycle:
+        target_cycle = resolve_cycle(idx["cycles"], args.cycle)
+    else:
+        active = [c for c in idx["cycles"] if classify_cycle_status(c) == "active"]
+        if len(active) != 1:
+            names = ", ".join(c.get("name") or "" for c in idx["cycles"])
+            raise RuntimeError(
+                f"未能唯一确定当前活跃周期（匹配到 {len(active)} 个），请显式传入周期名称。可用周期: {names or '(无)'}"
+            )
+        target_cycle = active[0]
+
+    cyc_ver = extract_cycle_version_label(target_cycle)
+    cyc_items = [it for it in idx["items"] if target_cycle["id"] in it["cycle_ids"]]
+    completed_items = [it for it in cyc_items if it["state_group"] == "completed"]
+    candidates = [
+        it
+        for it in completed_items
+        if it.get("has_rollover_banner")
+        and (
+            it.get("rollover_completed") != cyc_ver
+            or not it.get("rollover_completed_date")
+        )
+    ]
+
+    if args.dry_run:
+        plan = [
+            {
+                "key": it["key"],
+                "name": it["name"],
+                "completed_version": cyc_ver,
+                "completed_date": extract_completed_date_beijing(it),
+            }
+            for it in candidates
+        ]
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "cycle": target_cycle.get("name"),
+                        "version": cyc_ver,
+                        "completed_total": len(completed_items),
+                        "backfill_count": len(plan),
+                        "items": plan,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print("=== 已完成顺延项回填预览 (--dry-run，未写入 Plane) ===")
+            print(
+                f"目标周期: {target_cycle.get('name')} | "
+                f"已完成总计: {len(completed_items)} 项 | 待回填顶部完成版本: {len(plan)} 项"
+            )
+            for p in plan:
+                print(
+                    f"- {p['key']} {p['name']} -> 完成版本：{p['completed_version']}（{p['completed_date']}）"
+                )
+        return 0
+
+    if not candidates:
+        print(f"周期 '{target_cycle.get('name')}' 没有需要回填完成版本的已完成顺延项。")
+        return 0
+
+    updated_records: list[dict[str, str]] = []
+    for it in candidates:
+        detail = client.request("GET", f"/projects/{pid}/issues/{it['id']}/")
+        cur_html = detail.get("description_html") or ""
+        done_dt = extract_completed_date_beijing(detail)
+        new_html, did_fill = fill_rollover_completed_version(
+            cur_html,
+            cyc_ver,
+            completed_date=done_dt,
+        )
+        if did_fill:
+            client.request(
+                "PATCH",
+                f"/projects/{pid}/issues/{it['id']}/",
+                payload={"description_html": new_html},
+            )
+            updated_records.append(
+                {
+                    "key": it["key"],
+                    "name": it["name"],
+                    "completed": f"{cyc_ver}（{done_dt}）",
+                }
+            )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "cycle": target_cycle.get("name"),
+                    "version": cyc_ver,
+                    "updated_count": len(updated_records),
+                    "items": updated_records,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(f"已完成顺延项顶部完成版本回填完毕: {target_cycle.get('name')}")
+        print(f"- 已回填: {len(updated_records)} 项")
+        for r in updated_records:
+            print(f"  - {r['key']} -> {r['completed']} | {r['name']}")
+    return 0
+
+
+def _classify_report_item(item: dict[str, Any]) -> str:
+    """将工作项归类为 verify(核验) / fix(修复) / optimize(优化) / feature(新增更新)。"""
+    name = (item.get("name") or "").strip()
+    lower_name = name.lower()
+    labels_lower = [str(lb).strip().lower() for lb in (item.get("labels") or [])]
+
+    if (
+        re.match(r"^[\[【](?:核验|验收|测试验收|qa)[\]】]", name, re.IGNORECASE)
+        or any(k in lb for lb in labels_lower for k in ("核验", "验收", "测试验证"))
+    ):
+        return "verify"
+    if (
+        re.match(r"^[\[【](?:缺陷|bug|修复|故障|问题)[\]】]", name, re.IGNORECASE)
+        or re.match(r"^(?:修复|解决|fix\b)", lower_name)
+        or any(k in lb for lb in labels_lower for k in ("缺陷", "bug", "修复", "故障"))
+    ):
+        return "fix"
+    if (
+        re.match(r"^[\[【](?:优化|体验|改进|重构|调整|性能)[\]】]", name, re.IGNORECASE)
+        or re.match(r"^(?:优化|改进|美化|调整|提升|重构|精简)", name)
+        or any(k in lb for lb in labels_lower for k in ("优化", "体验", "改进", "性能"))
+    ):
+        return "optimize"
+    return "feature"
+
+
+def _strip_title_tag(title: str) -> str:
+    """去除标题开头的 [缺陷] / [优化] / [功能] 等分类前缀，便于生成更新日志草稿。"""
+    return re.sub(r"^[\[【][^\]】]{1,10}[\]】]\s*", "", (title or "").strip()).strip()
+
+
+def cmd_cycle_report(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ws = args.workspace or cfg["workspace"]
+    client = PlaneClient(cfg["base_url"], cfg["api_key"], ws)
+    project = resolve_project(client, args.project)
+    idx = build_project_issue_index(client, project, include_modules=not args.no_modules)
+
+    target_raw = (args.target or "").strip()
+    channel_filter = (args.channel or "").strip().lower() or None
+
+    matched_cycles: list[dict[str, Any]] = []
+    report_title_ver = target_raw
+    try:
+        ver_info = split_cycle_version(target_raw)
+    except ValueError:
+        ver_info = None
+
+    if ver_info and ver_info["channel"] is None:
+        # 传入基线版本号（如 v0.2.54）：自动聚合该基线下全部测试/灰度/正式周期
+        base_ver = ver_info["base_version"].lower()
+        report_title_ver = ver_info["base_version"]
+        for cyc in idx["cycles"]:
+            parsed = parse_cycle_name(cyc.get("name") or "")
+            if not parsed:
+                continue
+            if parsed["base_version"].lower() != base_ver:
+                continue
+            if channel_filter and (parsed.get("channel") or "stable") != channel_filter:
+                continue
+            matched_cycles.append(cyc)
+    else:
+        matched_cycles = [resolve_cycle(idx["cycles"], target_raw)]
+        parsed_single = parse_cycle_name(matched_cycles[0].get("name") or "")
+        if parsed_single:
+            report_title_ver = parsed_single["version"]
+
+    if not matched_cycles:
+        available = ", ".join(c.get("name") or "" for c in idx["cycles"])
+        raise RuntimeError(
+            f"未找到与 '{target_raw}' 匹配的版本周期（channel={channel_filter or 'all'}）。"
+            f"当前项目周期: {available or '(无)'}"
+        )
+
+    def _cyc_sort_key(c: dict[str, Any]) -> tuple[int, int, str]:
+        p = parse_cycle_name(c.get("name") or "") or {}
+        ch = p.get("channel") or "zzz"
+        ch_rank = {"alpha": 1, "test": 2, "beta": 3, "rc": 4, "zzz": 5}.get(ch, 6)
+        it_num = int(p.get("iteration") or 0)
+        s_dt, _ = extract_cycle_dates(c)
+        return (ch_rank, it_num, s_dt.isoformat() if s_dt else (c.get("name") or ""))
+
+    matched_cycles.sort(key=_cyc_sort_key)
+    matched_ids = {c["id"] for c in matched_cycles}
+    cyc_name_by_id = {c["id"]: c.get("name") or c["id"] for c in matched_cycles}
+
+    cyc_ver_by_id = {c["id"]: extract_cycle_version_label(c) for c in matched_cycles}
+
+    completed_items: list[dict[str, Any]] = []
+    pending_items: list[dict[str, Any]] = []
+    backlog_items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for it in idx["items"]:
+        hit_cids = [cid for cid in it["cycle_ids"] if cid in matched_ids]
+        if not hit_cids or it["id"] in seen_ids:
+            continue
+        seen_ids.add(it["id"])
+        rec = dict(it)
+        rec["matched_cycles"] = [cyc_name_by_id[cid] for cid in hit_cids]
+        rec["matched_versions"] = [cyc_ver_by_id[cid] for cid in hit_cids]
+        rec["category"] = _classify_report_item(it)
+        if it["state_group"] == "completed":
+            completed_items.append(rec)
+        elif it["state_group"] == "backlog":
+            backlog_items.append(rec)
+        elif it["state_group"] != "cancelled":
+            pending_items.append(rec)
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "feature": [],
+        "optimize": [],
+        "fix": [],
+        "verify": [],
+    }
+    for it in completed_items:
+        buckets[it["category"]].append(it)
+
+    for grp in buckets.values():
+        grp.sort(key=lambda x: -(x.get("sequence_id") or 0))
+    pending_items.sort(key=lambda x: (x["state_sequence"], -(x.get("sequence_id") or 0)))
+
+    cycle_summaries = []
+    for c in matched_cycles:
+        s_dt, e_dt = extract_cycle_dates(c)
+        c_items = [it for it in idx["items"] if c["id"] in it["cycle_ids"]]
+        c_done = sum(1 for it in c_items if it["state_group"] == "completed")
+        cycle_summaries.append(
+            {
+                "id": c["id"],
+                "name": c.get("name"),
+                "status": classify_cycle_status(c),
+                "start_date": s_dt.isoformat() if s_dt else None,
+                "end_date": e_dt.isoformat() if e_dt else None,
+                "completed": c_done,
+                "total": len(c_items),
+            }
+        )
+
+    # 拼装 Markdown 汇总报告
+    today_str = today_beijing()
+    md_lines: list[str] = [
+        f"# {project.get('identifier')} · {report_title_ver} 测试周期汇总与发版报告",
+        "",
+        f"- **生成日期**：{today_str}",
+        f"- **覆盖周期（{len(cycle_summaries)} 个）**：",
+    ]
+    for cs in cycle_summaries:
+        span = f"{cs['start_date'] or '?'} ~ {cs['end_date'] or '?'}"
+        md_lines.append(f"  - `{cs['name']}`（{span}，已完成 {cs['completed']}/{cs['total']}）")
+
+    md_lines.extend(
+        [
+            f"- **完成总计**：**{len(completed_items)} 项**（新增/更新 {len(buckets['feature'])}｜优化 {len(buckets['optimize'])}｜修复 {len(buckets['fix'])}｜核验 {len(buckets['verify'])}）",
+            f"- **尚有未完成**：**{len(pending_items)} 项**（另待规划 {len(backlog_items)} 项）",
+            "",
+        ]
+    )
+
+    section_meta = [
+        ("feature", "一、新增与更新"),
+        ("optimize", "二、体验与工程优化"),
+        ("fix", "三、问题修复"),
+    ]
+    multi_cycle_report = len(matched_cycles) > 1
+
+    def _format_round_suffix(it: dict[str, Any]) -> str:
+        done_ver = it.get("rollover_completed") or (it.get("matched_versions") or [""])[0]
+        roll_from = it.get("rollover_from") or []
+        parts: list[str] = []
+        if multi_cycle_report and done_ver:
+            parts.append(short_cycle_round_label(done_ver))
+        if roll_from:
+            short_from = "→".join(short_cycle_round_label(v) for v in roll_from)
+            parts.append(f"原 {short_from} 未完成")
+        return f" `{' · '.join(parts)}`" if parts else ""
+
+    for key, heading in section_meta:
+        grp = buckets[key]
+        md_lines.append(f"## {heading}（{len(grp)}）")
+        if not grp:
+            md_lines.append("- 无")
+        else:
+            for it in grp:
+                mods = f" `{' / '.join(it['modules'])}`" if it["modules"] else ""
+                rnd = _format_round_suffix(it)
+                md_lines.append(f"- `{it['key']}` {it['name']}{mods}{rnd}")
+        md_lines.append("")
+
+    verify_grp = buckets["verify"]
+    md_lines.append(f"## 四、核验通过项（{len(verify_grp)}）")
+    if not verify_grp:
+        md_lines.append("- 无")
+    elif args.include_verify:
+        for it in verify_grp:
+            md_lines.append(f"- `{it['key']}` {it['name']}")
+    else:
+        keys_preview = ", ".join(it["key"] for it in verify_grp[:12])
+        more = f" 等共 {len(verify_grp)} 项" if len(verify_grp) > 12 else ""
+        md_lines.append(f"- 已通过 {len(verify_grp)} 项内部核验（{keys_preview}{more}；追加 `--include-verify` 可展开全量明细）")
+    md_lines.append("")
+
+    if pending_items or backlog_items:
+        md_lines.append(f"## 五、未完成 / 待结转事项（{len(pending_items)} 项进行中/待办，{len(backlog_items)} 项待规划）")
+        for it in pending_items:
+            md_lines.append(f"- `{it['key']}` [{it['state_name']}] {it['name']}")
+        if backlog_items:
+            md_lines.append(f"- 待规划（建议不进正式版）：{', '.join(it['key'] for it in backlog_items)}")
+        md_lines.append("")
+
+    # 对外正式版 CHANGELOG 参考草稿（自动剔除核验项，更新在前、修复在后）
+    clean_ver = report_title_ver.lstrip("vV")
+    md_lines.extend(
+        [
+            "---",
+            "",
+            "## 正式版 `CHANGELOG.md` 候选草稿（自动过滤 `[核验]` 项，请按 AGENTS.md 润色为 2–5 条单行用户文案）",
+            "",
+            "```markdown",
+            f"## {clean_ver} - {today_str}",
+            "",
+        ]
+    )
+    changelog_candidates = buckets["feature"] + buckets["optimize"] + buckets["fix"]
+    if not changelog_candidates:
+        md_lines.append("- （本周期仅有内部核验项，请根据实际用户感知补充更新日志）")
+    else:
+        for it in buckets["feature"] + buckets["optimize"]:
+            md_lines.append(f"- {_strip_title_tag(it['name'])}")
+        for it in buckets["fix"]:
+            txt = _strip_title_tag(it["name"])
+            if not txt.startswith("修复"):
+                txt = f"修复{txt}"
+            md_lines.append(f"- {txt}")
+    md_lines.extend(["", "发布公司：GZRX", "```"])
+
+    report_md = "\n".join(md_lines)
+
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report_md + "\n", encoding="utf-8")
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": {
+                        "id": project["id"],
+                        "identifier": project.get("identifier"),
+                        "name": project.get("name"),
+                    },
+                    "target": report_title_ver,
+                    "generated_at": today_str,
+                    "cycles": cycle_summaries,
+                    "counts": {
+                        "completed": len(completed_items),
+                        "feature": len(buckets["feature"]),
+                        "optimize": len(buckets["optimize"]),
+                        "fix": len(buckets["fix"]),
+                        "verify": len(buckets["verify"]),
+                        "pending": len(pending_items),
+                        "backlog": len(backlog_items),
+                    },
+                    "buckets": buckets,
+                    "pending": pending_items,
+                    "backlog": backlog_items,
+                    "markdown": report_md,
+                    "out_file": str(Path(args.out).expanduser().resolve()) if args.out else None,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(report_md)
+    if args.out:
+        print(f"\n[已保存汇总报告]: {Path(args.out).expanduser().resolve()}")
     return 0
 
 
@@ -3309,10 +4066,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctransfer.add_argument("from_cycle", help="源周期名称或 UUID")
     p_ctransfer.add_argument("to_cycle", help="目标下一版本周期名称或 UUID")
     p_ctransfer.add_argument("--include-backlog", action="store_true", help="同时结转待规划(backlog)状态项（默认跳过）")
+    p_ctransfer.add_argument("--no-banner", action="store_true", help="结转时不向工作项正文顶部写入「周期流转」引用块")
     p_ctransfer.add_argument("--dry-run", action="store_true", help="仅预览结转清单，不实际写入 Plane")
     p_ctransfer.add_argument("--workspace", help="工作区标识")
     p_ctransfer.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
     p_ctransfer.set_defaults(func=cmd_cycle_transfer)
+
+    p_cbackfill = c_sub.add_parser(
+        "backfill",
+        help="一键批量回填指定周期（默认当前活跃周期）中已完成顺延项正文顶部的「完成版本（YYYY-MM-DD）」",
+    )
+    p_cbackfill.add_argument("project", help="项目标识 (如 RX003)、项目名称或项目 UUID")
+    p_cbackfill.add_argument("cycle", nargs="?", help="可选：目标周期名称或 UUID（不传默认当前活跃周期）")
+    p_cbackfill.add_argument("--dry-run", action="store_true", help="仅预览待回填清单，不实际写入 Plane")
+    p_cbackfill.add_argument("--workspace", help="工作区标识")
+    p_cbackfill.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_cbackfill.set_defaults(func=cmd_cycle_backfill)
+
+    p_creport = c_sub.add_parser(
+        "report",
+        help="按基线版本号聚合多轮测试周期（如 v0.2.54-test.1/.2/.3）生成新增/优化/修复汇总报告与 CHANGELOG 草稿",
+    )
+    p_creport.add_argument(
+        "project",
+        help="项目标识 (如 RX003)、项目名称或项目 UUID",
+    )
+    p_creport.add_argument(
+        "target",
+        help="正式基线版本号（如 v0.2.54，自动聚合 v0.2.54-test.*）或单个周期名/UUID",
+    )
+    p_creport.add_argument(
+        "--channel",
+        help="仅筛选指定预发布通道（如 test / beta / stable，默认聚合该基线下全部周期）",
+    )
+    p_creport.add_argument(
+        "--include-verify",
+        action="store_true",
+        help="在报告中展开全部 [核验] 类工作项明细（默认折叠为计数摘要）",
+    )
+    p_creport.add_argument("--out", help="可选：将 Markdown 汇总报告写入本地文件")
+    p_creport.add_argument("--no-modules", action="store_true", help="跳过反查模块以加速输出")
+    p_creport.add_argument("--workspace", help="工作区标识")
+    p_creport.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_creport.set_defaults(func=cmd_cycle_report)
 
     return parser
 
