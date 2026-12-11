@@ -1,6 +1,8 @@
 ---
 name: {{SKILL_NAME}}
 description: {{SKILL_DESCRIPTION}}
+metadata:
+  version: "1.0.0"
 ---
 
 # {{SKILL_TITLE}}

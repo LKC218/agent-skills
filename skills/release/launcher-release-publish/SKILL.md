@@ -5,6 +5,8 @@ description: >-
   支持正式服（stable 三段号）与测试服（test 四段小版本号 x.y.z-test.N.M / -Sub）完全隔离发布、
   Fail-Fast 编前预检、CHANGELOG 门禁、线上四重验收及联动 plane-work-item-closeout / plane-cycle-release 收口。
   当用户输入“发布最新安装包和更新日志文案”、“打包发布 Launcher”、“发布测试服版本”、“使用 -Sub 发测试热修”或请求发布新版本客户端时触发。
+metadata:
+  version: "1.0.0"
 ---
 
 # 智匠云 Launcher 客户端自动化发布技能

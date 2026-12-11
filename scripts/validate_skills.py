@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SKILLS_DIR = ROOT_DIR / "skills"
 NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 ALLOWED_CATEGORIES = {"3d", "frontend", "workflow", "release", "general"}
 FORBIDDEN_NAMES = {".env", ".DS_Store", "Thumbs.db", "__pycache__", "node_modules"}
 ALLOWED_TOP_LEVEL = {
@@ -51,6 +52,10 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str] | None:
                 value = ""
             meta[key] = value
             current_key = key
+        elif current_key == "metadata" and raw_line.startswith((" ", "\t")):
+            key, separator, value = raw_line.strip().partition(":")
+            if separator and key == "version":
+                meta["metadata.version"] = value.strip().strip('"').strip("'")
         elif current_key and raw_line.startswith((" ", "\t")):
             meta[current_key] = f"{meta[current_key]} {raw_line.strip()}".strip()
 
@@ -85,6 +90,7 @@ def validate_skill_dir(category: str, skill_dir: Path) -> tuple[list[str], list[
         meta, body = parsed
         name = meta.get("name", "").strip()
         description = meta.get("description", "").strip()
+        version = meta.get("metadata.version", "")
 
         if not name:
             errors.append(f"[{label}] frontmatter 缺少必填字段 name")
@@ -95,6 +101,9 @@ def validate_skill_dir(category: str, skill_dir: Path) -> tuple[list[str], list[
             errors.append(f"[{label}] frontmatter 缺少必填字段 description")
         elif len(description) < 10:
             warnings.append(f"[{label}] description 过短，建议补充用途与触发场景")
+
+        if not VERSION_PATTERN.fullmatch(version):
+            errors.append(f"[{label}] metadata.version 必须为主版本.次版本.修订号，例如 1.0.0")
 
         if not body:
             errors.append(f"[{label}] SKILL.md 正文不能为空")

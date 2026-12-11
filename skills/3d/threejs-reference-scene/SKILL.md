@@ -1,6 +1,8 @@
 ---
 name: threejs-reference-scene
 description: 用 Three.js 根据概念图、多视图或尺寸基准程序化搭建场景，按用户截图修正轮廓、装配接触、穿插或动画，并从实际页面进行同机位视觉验收。可选单体四视图与参考图叠加、查看通道、线框或动画控制。
+metadata:
+  version: "1.0.0"
 ---
 
 # Three.js 参考图建模与视觉验收

@@ -2,6 +2,8 @@
 name: plane-work-item-exec
 description: >-
   在任意业务代码项目中按指定 Plane 工作项编号或链接拉取需求与截图附件，结合源码制定修复或优化计划，经人工审核批准后执行改造并回写 Plane 状态与交付评论。适用于用户指定“处理 RX003-1”、“读取 Plane 工作项制定计划”等场景。
+metadata:
+  version: "1.0.0"
 ---
 
 # Plane 指定工作项需求读取与人工审核执行流
