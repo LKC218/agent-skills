@@ -14,7 +14,7 @@
 
 | 分类 | 技能 | 版本 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| `3d` | [`threejs-reference-scene`](skills/3d/threejs-reference-scene/SKILL.md) | `1.0.0` | 根据概念图、多视图或尺寸基准搭建 Three.js 场景，并用同机位截图比对模型与动画。 |
+| `3d` | [`threejs-reference-scene`](skills/3d/threejs-reference-scene/SKILL.md) | `1.1.0` | 根据概念图、多视图或尺寸基准建模，支持几何审计、多通道诊断、同机位视觉复核及 GLB / Blender 导出校验。 |
 | `workflow` | [`plane-work-item-create`](skills/workflow/plane-work-item-create/SKILL.md) | `1.0.0` | 把需求、缺陷或截图整理成 Plane 工作项，创建前查重，确认后建单并归入周期。 |
 | `workflow` | [`plane-work-item-exec`](skills/workflow/plane-work-item-exec/SKILL.md) | `1.0.0` | 读取 Plane 工作项和附件，经审核实施并回写，维护工作项归属与版本周期。 |
 | `workflow` | [`plane-work-item-closeout`](skills/workflow/plane-work-item-closeout/SKILL.md) | `1.0.0` | 提测或验收时抓取实机截图，提交附图评论并更新 Plane 工作项状态。 |
