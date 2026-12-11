@@ -27,7 +27,11 @@ python scripts/new_skill.py <skill-name> --category <category> --description "�
 python scripts/validate_skills.py
 ```
 
-4. 在 `README.md` 对应分类的「技能清单」表格中登记新增技能。
+4. 在 `README.md` 的「技能清单」中登记新增技能和版本 `1.0.0`。
+
+## 更新已有技能
+
+根据[版本迭代规范](docs/skill-spec.md#版本迭代)选择递增级别，在提交技能变更时一并更新 `SKILL.md` 的 `metadata.version` 和 README 中的对应版本。
 
 ## 命名与目录要求
 
@@ -58,5 +62,5 @@ feat(3d): 新增 threejs-reference-scene 技能
 
 - [ ] `python scripts/validate_skills.py` 全部通过
 - [ ] 无敏感信息、临时文件或个人路径泄漏
-- [ ] `README.md` 对应分类的技能清单已同步更新
+- [ ] 受影响技能的版本已按规则递增，`SKILL.md` 与 `README.md` 中的版本一致
 - [ ] 脚本已在实际环境验证可运行

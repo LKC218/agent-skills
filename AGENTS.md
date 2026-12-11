@@ -20,5 +20,6 @@ feat(workflow): 收录 Plane 工作项创建与执行双技能
 ## 2. 技能入库与校验要求
 
 - 所有技能必须按领域归类存放在 `skills/<category>/<skill-name>/`（预设分类：`3d`、`frontend`、`workflow`、`release`、`general`），且技能名跨分类全局唯一。
+- 修改随技能分发的内容时，必须按[版本迭代规范](docs/skill-spec.md#版本迭代)递增 `metadata.version`，并在同一提交中更新 README 的对应版本。
 - 入库前必须排查并清除明文密码、API 令牌、私钥及个人本机绝对路径。
 - 提交前必须执行 `python scripts/validate_skills.py` 确保 0 错误，并同步更新 `README.md` 中的技能清单。
